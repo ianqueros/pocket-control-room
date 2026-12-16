@@ -1,0 +1,10 @@
+[Unit]
+Description=Retry queued Pocket backup reports
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=10min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

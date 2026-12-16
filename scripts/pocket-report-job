@@ -1,0 +1,66 @@
+#!/bin/bash
+# Store report metadata in the systemd RuntimeDirectory for this invocation.
+set -eu
+
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+read_metadata() {
+  local file
+  [[ -n ${RUNTIME_DIRECTORY:-} ]] || return 1
+  file=$RUNTIME_DIRECTORY/$1
+  if [[ $mode == unit ]]; then
+    # Only the backup user may read its own runtime files, which it can replace.
+    timeout --kill-after=.1s .5s setpriv --reuid "$reader" --regid "$gid" --clear-groups \
+      head -c 8192 -- "$file" 2>/dev/null
+  else
+    cat -- "$file" 2>/dev/null
+  fi
+}
+
+case "$1" in
+  start)
+    [[ -n ${RUNTIME_DIRECTORY:-} ]] || exit 0
+    stamp > "$RUNTIME_DIRECTORY/started"
+    ;;
+  record)
+    shift
+    [[ -n ${RUNTIME_DIRECTORY:-} ]] || exit 0
+    # Rename only after the full record is written, including on timeout or kill.
+    { stamp; printf '%s\n' "$2" "$3" "$4"; } > "$RUNTIME_DIRECTORY/$1.tmp"
+    mv -f -- "$RUNTIME_DIRECTORY/$1.tmp" "$RUNTIME_DIRECTORY/$1"
+    ;;
+  finish)
+    mode=$2
+    shift 2
+    if [[ $mode == unit ]]; then
+      reader=$1
+      gid=$(id -g "$reader")
+      shift
+    fi
+    now=$(stamp)
+    started=$(read_metadata started) || started=$now
+    for check; do
+      ended=$now
+      result=fail
+      summary="Job did not complete this step (${SERVICE_RESULT:-unknown})"
+      evidence='{}'
+      if metadata=$(read_metadata "$check"); then
+        mapfile -t record <<< "$metadata"
+        if (( ${#record[@]} == 4 )); then
+          ended=${record[0]} result=${record[1]} summary=${record[2]} evidence=${record[3]}
+        fi
+      fi
+      if [[ $mode == unit ]]; then
+        ended=$now
+        if [[ ${SERVICE_RESULT:-} == success ]]; then
+          result=ok summary='Job completed'
+        else
+          result=fail summary="Job failed (${SERVICE_RESULT:-unknown}, ${EXIT_STATUS:-no exit status})"
+        fi
+      fi
+      /usr/local/bin/pocket-report --spool "$check" "$result" "$started" "$ended" "$summary" \
+        "$evidence" || :
+    done
+    ;;
+  *) exit 2 ;;
+esac

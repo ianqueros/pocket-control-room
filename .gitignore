@@ -1,0 +1,15 @@
+.env
+.env.*
+.venv/
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+dist/
+playwright-report/
+test-results/
+
+# Local configuration; start from the *.example.* files.
+/checks.yaml
+/alerts.json

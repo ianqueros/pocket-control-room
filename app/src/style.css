@@ -1,0 +1,467 @@
+@import "tailwindcss" source("./");
+
+@font-face {
+  font-family: "Pocket Symbols";
+  src: url("./shared/assets/material-symbols-rounded.woff2") format("woff2");
+  font-display: block;
+}
+
+/* Token values come from src/theme/theme.ts through the virtual:pocket-theme.css module. */
+@theme inline {
+  --color-*: initial;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-primary: var(--primary);
+  --color-secondary: var(--secondary);
+  --color-ring: var(--primary);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-fail: var(--fail);
+  --color-stale: var(--stale);
+  --color-pending: var(--pending);
+  --color-flapping: var(--flapping);
+  --color-warning: var(--warn);
+  --color-destructive: var(--fail);
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --font-*: initial;
+  --font-sans: var(--pocket-font-sans);
+  --font-mono: var(--pocket-font-mono);
+  --radius-*: initial;
+  --radius-sm: var(--pocket-radius-sm);
+  --radius-md: var(--pocket-radius-md);
+  --radius-lg: var(--pocket-radius-lg);
+}
+
+@layer base {
+  html {
+    overscroll-behavior-y: none;
+  }
+
+  /* Keep keyboard focus clear of the fixed bottom navigation on phones. */
+  @media (width < 40rem) {
+    html {
+      scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom));
+    }
+  }
+
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    min-height: 100vh;
+    min-height: 100dvh;
+    line-height: 1.5;
+    padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  .material-icon {
+    display: inline-block;
+    flex: none;
+    width: 1em;
+    height: 1em;
+    font-family: "Pocket Symbols";
+    font-weight: normal;
+    vertical-align: -0.125em;
+  }
+
+  .material-icon::before {
+    display: block;
+    line-height: 1;
+    content: attr(data-glyph);
+  }
+
+  .site-header {
+    position: sticky;
+    z-index: 1;
+    top: env(safe-area-inset-top);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .page-main {
+    padding-block: 1.5rem;
+  }
+
+  /*
+   * The conversation fills the screen and never scrolls the document: the messages scroll inside
+   * their own region and the composer stays above the bottom panel. When a keyboard leaves too
+   * little room, the page area scrolls instead of the document.
+   */
+  html:has(.agent-conversation) {
+    overflow: hidden;
+  }
+
+  #root:has(.agent-conversation) {
+    position: fixed;
+    inset: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .page-main:has(> .agent-conversation) {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+    padding-top: 0.5rem;
+  }
+
+  @media (width < 40rem) {
+    .site-header {
+      position: fixed;
+      inset: auto 0 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 0;
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+
+    .page-main {
+      padding-block: 1.125rem 5.25rem;
+    }
+  }
+
+  .pull-refresh {
+    position: fixed;
+    z-index: 1;
+    inset: calc(0.5rem + env(safe-area-inset-top)) auto auto 50%;
+    translate: -50%;
+    pointer-events: none;
+  }
+
+  /* .panel sets the card background; this selector must outrank it. */
+  .panel.status-hero {
+    background:
+      radial-gradient(
+        circle at 100% 100%,
+        color-mix(in srgb, var(--secondary) 14%, transparent),
+        transparent 55%
+      ),
+      linear-gradient(132deg, color-mix(in srgb, var(--card) 88%, var(--primary)), var(--card) 60%);
+  }
+
+  .section-title {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .section-title::before {
+    content: "";
+    width: 0.1875rem;
+    height: 1em;
+    border-radius: var(--pocket-radius-sm);
+    background: var(--secondary);
+  }
+
+  .skeleton {
+    background: linear-gradient(105deg, var(--card), var(--muted) 45%, var(--card));
+  }
+
+  .brand-tile {
+    display: grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+    place-items: center;
+    overflow: hidden;
+    border-radius: var(--pocket-radius-md);
+  }
+
+  .brand-tile[data-tile] {
+    padding: 0.1875rem;
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+
+  .brand-tile[data-tile="dark"] {
+    background: var(--icon-tile-dark);
+  }
+
+  .brand-tile[data-tile="light"] {
+    padding: 0.125rem;
+    background: var(--icon-tile-light);
+  }
+
+  .brand-tile img {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    object-fit: contain;
+  }
+
+  .relative-time {
+    text-decoration: underline dotted;
+    user-select: none;
+    text-underline-offset: 0.2em;
+    -webkit-touch-callout: none;
+  }
+
+  .relative-time-exact,
+  .relative-time:is(:focus-visible, [data-revealed]) .relative-time-age {
+    display: none;
+  }
+
+  .relative-time:is(:focus-visible, [data-revealed]) .relative-time-exact {
+    display: inline;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .landing :is(.site-brand, .status-hero) {
+      animation: pocket-signal-in 300ms ease-out both;
+    }
+
+    .landing .page-main {
+      animation: pocket-content-in 320ms ease-out 100ms both;
+    }
+  }
+
+  @keyframes pocket-signal-in {
+    from {
+      scale: 0.98;
+    }
+  }
+
+  @keyframes pocket-content-in {
+    from {
+      opacity: 0.86;
+      translate: 0 0.25rem;
+    }
+  }
+
+  .page-width {
+    width: min(100%, 52rem);
+    margin-inline: auto;
+    padding-left: max(1rem, env(safe-area-inset-left));
+    padding-right: max(1rem, env(safe-area-inset-right));
+  }
+
+  .panel {
+    border: 1px solid var(--border);
+    border-radius: var(--pocket-radius-lg);
+    background: var(--card);
+  }
+
+  .skip-link {
+    position: fixed;
+    z-index: 2;
+    top: max(0.5rem, env(safe-area-inset-top));
+    left: max(0.5rem, env(safe-area-inset-left));
+    padding: 0.75rem;
+    background: var(--card);
+    color: var(--primary);
+  }
+
+  .skip-link:not(:focus) {
+    clip-path: inset(50%);
+  }
+
+  #main-content,
+  .markdown [id] {
+    scroll-margin-top: calc(8rem + env(safe-area-inset-top));
+  }
+
+  @media (width < 40rem) {
+    #main-content,
+    .markdown [id] {
+      scroll-margin-top: calc(1rem + env(safe-area-inset-top));
+    }
+  }
+
+  .markdown {
+    min-width: 0;
+    padding-block: 1rem;
+    border-top: 1px solid var(--border);
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+  }
+
+  .markdown :where(p, ul, ol, blockquote, pre, table, dl, hr) {
+    margin-block: 0 1em;
+  }
+
+  .markdown :where(h1, h2, h3, h4, h5, h6) {
+    margin-block: 1.25em 0.4em;
+    line-height: 1.3;
+    font-weight: 600;
+  }
+
+  .markdown > :first-child {
+    margin-top: 0;
+  }
+
+  .markdown h1 {
+    font-size: 1.375rem;
+  }
+
+  .markdown h2 {
+    font-size: 1.2rem;
+  }
+
+  .markdown h3 {
+    font-size: 1.075rem;
+  }
+
+  .markdown a {
+    color: var(--primary);
+    text-decoration: underline;
+    text-underline-offset: 0.16em;
+  }
+
+  .markdown ul,
+  .markdown ol {
+    padding-inline-start: 1.5em;
+  }
+
+  .markdown ul {
+    list-style-type: disc;
+  }
+
+  .markdown ol {
+    list-style-type: decimal;
+  }
+
+  .markdown li + li {
+    margin-top: 0.25em;
+  }
+
+  .markdown li :where(ul, ol, p) {
+    margin-block: 0.25em;
+  }
+
+  .markdown blockquote {
+    padding-inline-start: 1em;
+    border-inline-start: 2px solid var(--border);
+    color: var(--muted-foreground);
+  }
+
+  .markdown :not(pre) > code {
+    padding-inline: 0.2em;
+    background: var(--muted);
+  }
+
+  .markdown pre {
+    max-width: 100%;
+    overflow-x: auto;
+    padding: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--pocket-radius-md);
+    background: var(--card);
+    font-size: 0.875em;
+    overflow-wrap: normal;
+  }
+
+  .markdown table {
+    display: block;
+    width: max-content;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-wrap: normal;
+  }
+
+  .markdown :where(th, td) {
+    border: 1px solid var(--border);
+    padding: 0.25em 0.6em;
+    text-align: start;
+  }
+
+  .markdown th {
+    background: var(--muted);
+  }
+
+  .markdown [style="text-align:left"],
+  .markdown [align="left"] {
+    text-align: left;
+  }
+
+  .markdown [style="text-align:center"],
+  .markdown [align="center"] {
+    text-align: center;
+  }
+
+  .markdown [style="text-align:right"],
+  .markdown [align="right"] {
+    text-align: right;
+  }
+
+  .markdown > :first-child > :first-child {
+    margin-top: 0;
+  }
+
+  .markdown img {
+    max-width: 100%;
+    height: auto;
+  }
+
+  .markdown .task-image {
+    display: inline-block;
+    max-width: 100%;
+    cursor: zoom-in;
+  }
+
+  .markdown .task-image img {
+    border-radius: var(--pocket-radius-md);
+  }
+
+  .mermaid-figure {
+    margin-block: 0 1em;
+    padding: 0.75rem;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--pocket-radius-lg);
+    background: var(--card);
+  }
+
+  .mermaid-figure img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    margin-inline: auto;
+  }
+
+  /* Mermaid measures text while it draws, so its frame must have a layout box. */
+  .diagram-renderer {
+    position: fixed;
+    top: 0;
+    left: -200vw;
+    width: 1200px;
+    height: 800px;
+    border: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  .lightbox {
+    width: 100vw;
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+      env(safe-area-inset-left);
+    border: 0;
+    background: transparent;
+    color: var(--foreground);
+  }
+
+  .lightbox::backdrop {
+    background: color-mix(in srgb, var(--card) 92%, transparent);
+  }
+
+  .lightbox-image {
+    max-width: none;
+    margin: auto;
+    background: var(--card);
+  }
+}

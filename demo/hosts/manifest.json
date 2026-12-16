@@ -1,0 +1,6 @@
+{
+  "homelab": {
+    "/etc/nginx/conf.d/pocket.conf": {"sha256": "05ccba5ddfa4d83cb09c55bac10abb66b7fa02bed10973e4b762d7eb02fab26b", "source": "ops:hosts/homelab/etc/nginx/conf.d/pocket.conf"},
+    "~owner/.config/example/settings.json": {"sha256": "057c817c6a65ba4c95e68d754eaf8323b5714e95d5ecb624049f5afe95e47ba4", "source": "ops:hosts/homelab/home/owner/.config/example/settings.json"}
+  }
+}

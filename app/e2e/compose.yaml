@@ -1,0 +1,34 @@
+services:
+  db:
+    healthcheck:
+      # Each run initializes a fresh database volume.
+      start_period: 30s
+  server:
+    environment:
+      POCKET_TELEGRAM_BASE_URL: http://probe:8080
+      POCKET_RESEND_BASE_URL: http://probe:8080
+      POCKET_ALERTS_FILE: /test-state/alerts.json
+    volumes:
+      - ${POCKET_E2E_PROBE_STATE:?use app/e2e/run.sh}:/test-state:ro
+  probe:
+    image: node:24-bookworm-slim
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [node, /probe.mjs]
+    volumes:
+      - ./app/e2e/probe.mjs:/probe.mjs:ro
+      - ${POCKET_E2E_PROBE_STATE:?use app/e2e/run.sh}:/state:ro
+    networks: [probes]
+  worker:
+    environment:
+      POCKET_COLLECTOR_KEY_FILE: !reset null
+    volumes: !reset []
+    depends_on:
+      probe:
+        condition: service_started
+
+networks:
+  probes:
+    internal: true

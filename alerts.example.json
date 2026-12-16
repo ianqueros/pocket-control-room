@@ -1,0 +1,11 @@
+{
+  "timezone": "America/Sao_Paulo",
+  "quiet_from": "22:00",
+  "quiet_until": "07:00",
+  "summary_at": "08:00",
+  "failure_duration_seconds": {"high": 180, "medium": 600, "low": 1800},
+  "canary_failure_duration_seconds": 300,
+  "public_base_url": "https://pocket.example.com:8443/",
+  "email_from": "Pocket <alerts@example.com>",
+  "email_to": "owner@example.com"
+}

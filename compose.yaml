@@ -1,0 +1,162 @@
+name: pocket
+
+services:
+  db:
+    image: postgres:17.12-bookworm
+    user: "999:999"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pocket
+      POSTGRES_USER: pocket
+      POSTGRES_PASSWORD: ${POCKET_DB_PASSWORD:?export POCKET_DB_PASSWORD}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    tmpfs:
+      - /tmp:mode=1777
+      - /var/run/postgresql:uid=999,gid=999,mode=0770
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, pocket, -d, pocket]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+    networks: [database]
+
+  server:
+    build: ./server
+    user: "${POCKET_CONFIG_UID:?use scripts/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/deploy.sh}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      POCKET_OWNER_LOGIN: ${POCKET_OWNER_LOGIN:?export POCKET_OWNER_LOGIN}
+      POCKET_PUBLIC_ORIGIN: ${POCKET_PUBLIC_ORIGIN:-https://pocket.example.com}
+      POCKET_PRIVATE_ORIGIN: ${POCKET_PRIVATE_ORIGIN:-https://pocket.example.com:8443}
+      POCKET_DB_HOST: db
+      POCKET_DB_NAME: pocket
+      POCKET_DB_USER: pocket
+      POCKET_DB_PASSWORD: ${POCKET_DB_PASSWORD:?export POCKET_DB_PASSWORD}
+      POCKET_WORKER_TOKEN: ${POCKET_WORKER_TOKEN:?export POCKET_WORKER_TOKEN}
+      POCKET_DRIFT_MANIFEST_URL: ${POCKET_DRIFT_MANIFEST_URL:-http://tasks:8080/internal/deployed-files/manifest}
+    # Bind mount contents are not part of the Compose service hash.
+    labels:
+      pocket.checks-sha256: ${POCKET_CHECKS_REVISION:-}
+      pocket.alerts-sha256: ${POCKET_ALERTS_REVISION:-}
+      pocket.reports-sha256: ${POCKET_REPORT_HASHES_REVISION:-}
+    volumes:
+      - type: bind
+        source: ${POCKET_CHECKS_FILE:-./checks.yaml}
+        target: /app/checks.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POCKET_ALERTS_SOURCE:-./alerts.json}
+        target: /app/alerts.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/telegram_bot_token
+        target: /run/pocket-alerts/telegram_bot_token
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/telegram_chat_id
+        target: /run/pocket-alerts/telegram_chat_id
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/resend_api_key
+        target: /run/pocket-alerts/resend_api_key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/report-token-hashes.json
+        target: /run/pocket-report-token-hashes.json
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [services, database, probes]
+
+  worker:
+    build: ./worker
+    user: "${POCKET_CONFIG_UID:?use scripts/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/deploy.sh}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    depends_on:
+      - server
+    environment:
+      POCKET_SERVER_BASE_URL: http://server:8080
+      POCKET_WORKER_TOKEN: ${POCKET_WORKER_TOKEN:?export POCKET_WORKER_TOKEN}
+      POCKET_COLLECTOR_KEY_FILE: /run/pocket-collector/key
+    volumes:
+      - type: bind
+        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/collector-key
+        target: /run/pocket-collector/key
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [probes]
+
+  tasks:
+    build: ./tasks
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    environment:
+      POCKET_OWNER_LOGIN: ${POCKET_OWNER_LOGIN:?export POCKET_OWNER_LOGIN}
+    volumes:
+      - type: bind
+        source: ${POCKET_TASKS_DIR:?export POCKET_TASKS_DIR}
+        target: /data/tasks
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POCKET_MANIFEST_DIR:?export POCKET_MANIFEST_DIR}
+        target: /data/hosts
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [services]
+
+  app:
+    build: ./app
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    environment:
+      POCKET_OWNER_LOGIN: ${POCKET_OWNER_LOGIN:?export POCKET_OWNER_LOGIN}
+      POCKET_SERVER_BASE_URL: http://server:8080
+      POCKET_TASKS_BASE_URL: ${POCKET_TASKS_BASE_URL:-http://tasks:8080}
+      POCKET_PUBLIC_ORIGIN: ${POCKET_PUBLIC_ORIGIN:-https://pocket.example.com}
+      POCKET_PRIVATE_ORIGIN: ${POCKET_PRIVATE_ORIGIN:-https://pocket.example.com:8443}
+    ports:
+      - "127.0.0.1:${POCKET_HTTP_PORT:-18476}:8080"
+      - "127.0.0.1:${POCKET_PUBLIC_HTTP_PORT:-18477}:8081"
+    networks: [services]
+
+networks:
+  services:
+  probes:
+  database:
+    internal: true
+
+volumes:
+  db-data:

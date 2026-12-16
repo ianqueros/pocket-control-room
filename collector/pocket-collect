@@ -1,0 +1,264 @@
+#!/usr/bin/python3
+"""Read-only host collector for Pocket.
+
+Installed on vps-1 as /usr/local/bin/pocket-collect (root:root 0755).
+The pocket-monitor user runs it through sudo from a forced SSH command.
+It prints one JSON object on stdout. It changes nothing and reads no .env file.
+"""
+
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import time
+
+JOBS_DB_CONTAINER = "jobs-db"  # the job database container
+JOBS_DB_NAME = "jobs"
+JOBS_DB_ROLE = "pocket_monitor"
+DISK_PATHS = ["/", "/var/lib/docker"]
+DEPLOYED_FILE_PATHS = (
+    "/etc/docker/daemon.json",
+    "/etc/fail2ban/fail2ban.local",
+    "/etc/fail2ban/jail.local",
+    "/etc/nftables.d/public_ingress.nft",
+    "/etc/ssh/sshd_config.d/01-hardening.conf",
+    "/etc/systemd/system/public-ingress.service",
+    "/etc/sudoers.d/pocket-monitor",
+    "/usr/local/bin/pocket-collect",
+)
+LOGIN_SHELLS_EXCLUDED = ("nologin", "false", "sync")
+MAX_ITEMS = 50
+ERROR_TEXT_LIMIT = 200
+
+
+def run(args, timeout=20):
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    return proc.returncode, proc.stdout, proc.stderr.strip()[:300]
+
+
+def section(fn):
+    try:
+        return fn()
+    except Exception as exc:  # each section reports its own error; the others still run
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def open_regular(path):
+    *directories, name = path[1:].split("/")
+    flags = os.O_PATH | os.O_NOFOLLOW
+    parent = os.open("/", flags | os.O_DIRECTORY)
+    try:
+        for part in directories:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        leaf = os.open(name, flags, dir_fd=parent)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    finally:
+        os.close(parent)
+    try:
+        if not stat.S_ISREG(os.fstat(leaf).st_mode):
+            return None
+        # Reopen the pinned inode, not the pathname, after rejecting special files.
+        return open(f"/proc/self/fd/{leaf}", "rb")
+    finally:
+        os.close(leaf)
+
+
+def file_metadata(path):
+    file = open_regular(path)
+    if file is None:
+        return None
+    with file:
+        info = os.fstat(file.fileno())
+        digest = hashlib.sha256()
+        while block := file.read(65536):
+            digest.update(block)
+    return {
+        "sha256": digest.hexdigest(),
+        "size": info.st_size,
+        "mode": f"{stat.S_IMODE(info.st_mode):04o}",
+        "owner": info.st_uid,
+        "mtime": info.st_mtime_ns // 1_000_000_000,
+    }
+
+
+def deployed_files(paths=DEPLOYED_FILE_PATHS):
+    return {"files": {path: file_metadata(path) for path in paths}}
+
+
+def disk():
+    out = {}
+    for path in DISK_PATHS:
+        if os.path.exists(path):
+            usage = shutil.disk_usage(path)
+            out[path] = {
+                "total_bytes": usage.total,
+                "used_bytes": usage.used,
+                "used_percent": round(usage.used * 100 / usage.total, 1),
+            }
+    return out
+
+
+def memory():
+    info = {}
+    with open("/proc/meminfo") as fh:
+        for line in fh:
+            key, value = line.split(":", 1)
+            info[key] = int(value.split()[0]) * 1024
+    total = info["MemTotal"]
+    available = info["MemAvailable"]
+    return {
+        "total_bytes": total,
+        "available_bytes": available,
+        "used_percent": round((total - available) * 100 / total, 1),
+        "swap_total_bytes": info.get("SwapTotal", 0),
+        "swap_free_bytes": info.get("SwapFree", 0),
+    }
+
+
+def load():
+    with open("/proc/loadavg") as fh:
+        one, five, fifteen = (float(x) for x in fh.read().split()[:3])
+    with open("/proc/uptime") as fh:
+        uptime = float(fh.read().split()[0])
+    return {"load1": one, "load5": five, "load15": fifteen, "cpus": os.cpu_count(), "uptime_seconds": int(uptime)}
+
+
+ACCEPTED = re.compile(r"Accepted (\S+) for (\S+) from (\S+) port \d+")
+FAILED = re.compile(r"Failed \S+ for (?:invalid user )?(\S+) from (\S+)|Invalid user (\S+) from (\S+)")
+
+
+def ssh_logins():
+    code, out, err = run(
+        ["journalctl", "-u", "ssh", "--since", "-24h", "--no-pager", "-o", "json", "--output-fields", "MESSAGE,__REALTIME_TIMESTAMP"],
+        timeout=30,
+    )
+    if code != 0:
+        return {"error": err}
+    accepted, failed, failed_sources = [], 0, {}
+    for line in out.splitlines():
+        entry = json.loads(line)
+        message = entry.get("MESSAGE")
+        if not isinstance(message, str):
+            continue
+        match = ACCEPTED.search(message)
+        if match:
+            accepted.append({
+                "time": int(entry["__REALTIME_TIMESTAMP"]) // 1_000_000,
+                "method": match.group(1),
+                "user": match.group(2),
+                "from": match.group(3),
+            })
+            continue
+        match = FAILED.search(message)
+        if match:
+            failed += 1
+            source = match.group(2) or match.group(4)
+            failed_sources[source] = failed_sources.get(source, 0) + 1
+    top = sorted(failed_sources.items(), key=lambda kv: kv[1], reverse=True)[:10]
+    return {
+        "window_hours": 24,
+        "accepted": accepted[-MAX_ITEMS:],
+        "accepted_total": len(accepted),
+        "failed_total": failed,
+        "failed_top_sources": [{"from": ip, "count": n} for ip, n in top],
+    }
+
+
+def key_fingerprints(path):
+    code, out, _ = run(["ssh-keygen", "-lf", path])
+    if code != 0:
+        return []
+    return [" ".join(line.split()[:2] + line.split()[-1:]) for line in out.splitlines() if line.strip()]
+
+
+def users():
+    login_users, keys = [], {}
+    for entry in pwd.getpwall():
+        if not entry.pw_shell.endswith(LOGIN_SHELLS_EXCLUDED):
+            login_users.append({"name": entry.pw_name, "uid": entry.pw_uid, "shell": entry.pw_shell})
+        for name in ("authorized_keys", "authorized_keys2"):
+            path = os.path.join(entry.pw_dir, ".ssh", name)
+            if os.path.isfile(path):
+                keys.setdefault(entry.pw_name, []).extend(key_fingerprints(path))
+    return {"login_users": login_users, "authorized_keys": keys}
+
+
+def listening():
+    code, out, err = run(["ss", "-H", "-ltnu"])
+    if code != 0:
+        return {"error": err}
+    sockets = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5:
+            sockets.add(f"{parts[0]} {parts[4]}")
+    return {"sockets": sorted(sockets)}
+
+
+def firewall():
+    code, out, err = run(["nft", "list", "table", "inet", "public_ingress"])
+    return {"public_ingress_loaded": code == 0, "rule_lines": len(out.splitlines()) if code == 0 else 0, "error": err if code else None}
+
+
+JOBS_SQL = f"""
+SELECT jsonb_build_object(
+  'failed', COALESCE((SELECT jsonb_agg(f) FROM (
+      SELECT id, kind, schedule_id, source, requested_at, finished_at,
+             left(error_message, {ERROR_TEXT_LIMIT}) AS error_message
+      FROM job_runs
+      WHERE status = 'FAILED' AND requested_at > now() - interval '7 days'
+      ORDER BY requested_at DESC LIMIT {MAX_ITEMS}) f), '[]'::jsonb),
+  'schedules', COALESCE((SELECT jsonb_agg(s) FROM (
+      SELECT a.id, a.kind, a.name, a.recurrence, a.frequency, a.frequency_interval,
+             a.frequency_time, a.starts_at,
+             (SELECT max(e.requested_at) FROM job_runs e WHERE e.schedule_id = a.id) AS last_run_at,
+             (SELECT e.status FROM job_runs e WHERE e.schedule_id = a.id
+                ORDER BY e.requested_at DESC LIMIT 1) AS last_status
+      FROM job_schedules a
+      WHERE a.status = 'ACTIVE' AND a.deleted_at IS NULL
+      ORDER BY a.name LIMIT {MAX_ITEMS}) s), '[]'::jsonb),
+  'now', now())
+"""
+
+
+def scheduled_jobs():
+    code, out, err = run(
+        ["docker", "exec", JOBS_DB_CONTAINER, "psql", "-X", "-q", "-At",
+         "-v", "ON_ERROR_STOP=1", "-U", JOBS_DB_ROLE, "-d", JOBS_DB_NAME,
+         "-c", "SET default_transaction_read_only = on; SET statement_timeout = '10s';",
+         "-c", JOBS_SQL],
+        timeout=30,
+    )
+    if code != 0:
+        return {"error": err}
+    return json.loads(out)
+
+
+def main():
+    started = time.time()
+    result = {
+        "host": os.uname().nodename,
+        "collected_at": int(started),
+        "disk": section(disk),
+        "memory": section(memory),
+        "load": section(load),
+        "ssh": section(ssh_logins),
+        "users": section(users),
+        "listening": section(listening),
+        "firewall": section(firewall),
+        "scheduled_jobs": section(scheduled_jobs),
+        "deployed_files": section(deployed_files),
+    }
+    result["duration_ms"] = int((time.time() - started) * 1000)
+    print(json.dumps(result, separators=(",", ":"), default=str))
+
+
+if __name__ == "__main__":
+    main()

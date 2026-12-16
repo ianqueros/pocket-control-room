@@ -1,0 +1,11 @@
+**
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!pocket
+!alembic/
+!alembic/**
+!src/
+!src/**
+**/__pycache__/
+**/*.py[cod]

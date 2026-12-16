@@ -1,0 +1,16 @@
+[Unit]
+Description=Send queued Pocket backup reports
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pocket-report --flush
+TimeoutStartSec=2min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pocket-report/spool
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

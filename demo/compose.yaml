@@ -1,0 +1,60 @@
+# Local demo overlay. From the repository root:
+#   docker compose --env-file demo/demo.env up --build
+# then open http://localhost:8080. Every credential under demo/ is public and fake.
+services:
+  server:
+    environment:
+      POCKET_TELEGRAM_BASE_URL: http://probe:8080
+      POCKET_RESEND_BASE_URL: http://probe:8080
+
+  worker:
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+  app:
+    ports: !reset []
+
+  # Local HTTP target and Telegram/Resend stand-in: alerts are accepted, never sent.
+  probe:
+    image: node:24-bookworm-slim
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [node, /probe.mjs]
+    volumes:
+      - ./app/e2e/probe.mjs:/probe.mjs:ro
+    networks: [probes]
+
+  seed:
+    image: node:24-bookworm-slim
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [node, /seed.mjs]
+    environment:
+      POCKET_WORKER_TOKEN: ${POCKET_WORKER_TOKEN}
+      DEMO_REPORT_TOKEN: dededededededededededededededededededededededededededededededede  # public demo token
+    volumes:
+      - ./demo/seed.mjs:/seed.mjs:ro
+    depends_on: [server, app]
+    networks: [probes, services]
+
+  # Stands in for Tailscale Serve: adds the owner identity header.
+  owner-proxy:
+    image: node:24-bookworm-slim
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [node, /owner-proxy.mjs]
+    environment:
+      POCKET_OWNER_LOGIN: ${POCKET_OWNER_LOGIN}
+    volumes:
+      - ./demo/owner-proxy.mjs:/owner-proxy.mjs:ro
+    ports:
+      - "127.0.0.1:${POCKET_DEMO_PORT:-8080}:8080"
+    depends_on: [app]
+    networks: [services]

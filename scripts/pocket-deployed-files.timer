@@ -1,0 +1,9 @@
+[Unit]
+Description=Report Pocket managed file hashes hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,103 @@
+[
+  {
+    "id": "local-readiness",
+    "group": "Test targets",
+    "name": "Local readiness",
+    "type": "http",
+    "target": "http://probe:8080/",
+    "interval_seconds": 2,
+    "timeout_seconds": 1,
+    "failure_duration_seconds": 1,
+    "severity": "high",
+    "expected_text": "ready"
+  },
+  {
+    "id": "local-collector",
+    "group": "vps",
+    "name": "Local collector",
+    "type": "collector",
+    "target": "probe:22022",
+    "interval_seconds": 3600,
+    "timeout_seconds": 1,
+    "severity": "high",
+    "ssh_user": "pocket-monitor",
+    "ssh_host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
+  {
+    "id": "local-users",
+    "group": "vps",
+    "name": "Login users and authorized keys",
+    "type": "collector-rule",
+    "target": "local-collector",
+    "rule": "users",
+    "interval_seconds": 3600,
+    "timeout_seconds": 1,
+    "severity": "high",
+    "failure_duration_seconds": 1,
+    "failures_to_fail": 1
+  },
+  {
+    "id": "local-policy",
+    "group": "Policy target",
+    "name": "Policy probe",
+    "type": "collector",
+    "target": "probe:22022",
+    "interval_seconds": 3600,
+    "timeout_seconds": 1,
+    "failure_duration_seconds": 1,
+    "severity": "high",
+    "ssh_user": "pocket-monitor",
+    "ssh_host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
+  {
+    "id": "local-backup",
+    "group": "Backups",
+    "name": "Local backup",
+    "type": "report",
+    "severity": "high",
+    "report_host": "homelab",
+    "report_schedule": "daily 00:00 America/Sao_Paulo",
+    "report_grace_seconds": 7200,
+    "report_max_age_seconds": 93600
+  },
+  {
+    "id": "brand-acme",
+    "group": "Acme",
+    "name": "Acme probe port",
+    "type": "tcp",
+    "target": "probe:8080",
+    "interval_seconds": 60,
+    "timeout_seconds": 1,
+    "severity": "low"
+  },
+  {
+    "id": "brand-globex",
+    "group": "Globex",
+    "name": "Globex probe port",
+    "type": "tcp",
+    "target": "probe:8080",
+    "interval_seconds": 60,
+    "timeout_seconds": 1,
+    "severity": "low"
+  },
+  {
+    "id": "brand-initech",
+    "group": "Initech",
+    "name": "Initech probe port",
+    "type": "tcp",
+    "target": "probe:8080",
+    "interval_seconds": 60,
+    "timeout_seconds": 1,
+    "severity": "low"
+  },
+  {
+    "id": "brand-pocket",
+    "group": "Pocket",
+    "name": "Pocket probe port",
+    "type": "tcp",
+    "target": "probe:8080",
+    "interval_seconds": 60,
+    "timeout_seconds": 1,
+    "severity": "low"
+  }
+]

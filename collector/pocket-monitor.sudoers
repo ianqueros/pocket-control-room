@@ -1,0 +1,1 @@
+pocket-monitor ALL=(root) NOPASSWD: /usr/local/bin/pocket-collect ""

@@ -1,0 +1,109 @@
+#!/bin/bash
+# Usage: pocket-report [--spool] CHECK STATUS START END SUMMARY EVIDENCE [JOB_EXIT]
+#        pocket-report --flush
+set +x
+umask 077
+spool_dir=${POCKET_REPORT_SPOOL_DIR:-/var/lib/pocket-report/spool}
+short_attempt=(--connect-timeout 1 --max-time 1.5)
+
+quote_json() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\n'/\\n}
+  value=${value//$'\r'/\\r}
+  value=${value//$'\t'/\\t}
+  value=${value//$'\b'/\\b}
+  value=${value//$'\f'/\\f}
+  printf '"%s"' "$value"
+}
+
+post() {
+  local check=$1 data=$2 token code
+  shift 2
+  local token_file=${POCKET_REPORT_TOKEN_FILE:-/etc/pocket/report-token}
+  local base_url=${POCKET_REPORT_URL:-https://pocket.example.com:8443}
+  [[ -r $token_file ]] || return 1
+  token=$(<"$token_file")
+  [[ $token =~ ^[a-f0-9]{64}$ ]] || return 1
+  # Use stdin for the header so the token is not in curl's process arguments.
+  code=$(printf 'Authorization: Bearer %s\n' "$token" | curl -q --silent \
+    --proto '=http,https' "$@" --header @- --header 'Content-Type: application/json' \
+    --data-binary "$data" --output /dev/null --write-out '%{http_code}' \
+    -- "${base_url%/}/api/reports/$check") && [[ $code == 2[0-9][0-9] ]]
+}
+
+private_spool() {
+  [[ -d $spool_dir && ! -L $spool_dir && -O $spool_dir &&
+    $(stat -c '%a' -- "$spool_dir") == 700 ]]
+}
+
+enqueue() {
+  local check=$1 ended=$2 payload=$3 pending name
+  private_spool || return 1
+  pending=$(mktemp -- "$spool_dir/.$ended.$check.XXXXXXXX") || return 1
+  name=${pending##*/.}
+  if ! { printf '%s' "$payload" > "$pending" && mv -T -- "$pending" "$spool_dir/$name.json"; }; then
+    rm -f -- "$pending"
+    return 1
+  fi
+}
+
+flush() (
+  export LC_ALL=C
+  shopt -s nullglob
+  local file name check lock
+  private_spool || return 1
+  exec {lock}>"$spool_dir/.flush.lock" || return 1
+  flock -n "$lock" || return 0
+  find "$spool_dir" -maxdepth 1 -type f \( -name '*.json' -o -name '.*.????????' \) \
+    ! -newermt "@$((EPOCHSECONDS - 604800))" -delete \
+    -printf 'pocket-report: dropped expired report %f\n' >&2 || return 1
+  for file in "$spool_dir"/*.json; do
+    name=${file##*/}
+    name=${name#*.}
+    check=${name%%.*}
+    if ! post "$check" "@$file" "${short_attempt[@]}"; then
+      printf 'pocket-report: flush deferred at %s\n' "$check" >&2
+      return 1
+    fi
+    rm -- "$file" || return 1
+  done
+)
+
+if [[ $# == 1 && $1 == --flush ]]; then
+  flush
+  exit $?
+fi
+spooling=false
+if [[ ${1:-} == --spool ]]; then
+  spooling=true
+  shift
+fi
+if (( $# < 6 || $# > 7 )) || [[ ${7:-0} != +([0-9]) ]]; then
+  printf 'Usage: pocket-report [--spool] CHECK STATUS START END SUMMARY EVIDENCE [JOB_EXIT]\n' >&2
+  exit 2
+fi
+check=$1
+if [[ $check =~ ^[a-z0-9-]+$ && $2 =~ ^(ok|warn|fail)$ ]]; then
+  printf -v payload '{"status":"%s","started_at":%s,"ended_at":%s,"summary":%s,"evidence":%s}' \
+    "$2" "$(quote_json "$3")" "$(quote_json "$4")" "$(quote_json "$5")" "$6"
+  if "$spooling"; then
+    # Don't let this run overtake a queued run of the same check.
+    shopt -s nullglob
+    queued=( "$spool_dir"/*."$check".*.json )
+    if (( ${#queued[@]} == 0 )) && post "$check" "$payload" "${short_attempt[@]}"; then
+      exit "${7:-0}"
+    fi
+    if [[ $4 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
+      enqueue "$check" "$4" "$payload"; then
+      printf 'pocket-report: queued %s\n' "$check" >&2
+      exit "${7:-0}"
+    fi
+  elif post "$check" "$payload" --connect-timeout 2 --max-time 4 --retry 2 \
+    --retry-delay 1 --retry-max-time 12 --retry-all-errors; then
+    exit "${7:-0}"
+  fi
+fi
+printf 'pocket-report: could not deliver %s\n' "${check//[^a-z0-9-]/?}" >&2
+exit "${7:-0}"

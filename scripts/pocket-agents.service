@@ -1,0 +1,25 @@
+[Unit]
+Description=Pocket agents service
+Wants=herdr.service
+After=herdr.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pocket-agents
+EnvironmentFile=%h/.config/pocket-agents/env
+UnsetEnvironment=POCKET_AGENTS_SOCKET POCKET_AGENTS_UPLOADS_DIR POCKET_AGENTS_KEY_HASH
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=~io_uring_setup
+# The sudo check needs the host's root-owned process metadata and UID mapping.
+ProtectProc=default
+ProcSubset=all
+
+[Install]
+WantedBy=default.target
