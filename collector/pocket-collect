@@ -6,6 +6,8 @@ The pocket-monitor user runs it through sudo from a forced SSH command.
 It prints one JSON object on stdout. It changes nothing and reads no .env file.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -15,6 +17,8 @@ import shutil
 import stat
 import subprocess
 import time
+from collections.abc import Callable, Iterable
+from typing import BinaryIO, TypedDict
 
 JOBS_DB_CONTAINER = "jobs-db"  # the job database container
 JOBS_DB_NAME = "jobs"
@@ -35,19 +39,27 @@ MAX_ITEMS = 50
 ERROR_TEXT_LIMIT = 200
 
 
-def run(args, timeout=20):
+class FileMetadata(TypedDict):
+    sha256: str
+    size: int
+    mode: str
+    owner: int
+    mtime: int
+
+
+def run(args: list[str], timeout: int = 20) -> tuple[int, str, str]:
     proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     return proc.returncode, proc.stdout, proc.stderr.strip()[:300]
 
 
-def section(fn):
+def section(fn: Callable[[], object]) -> object:
     try:
         return fn()
     except Exception as exc:  # each section reports its own error; the others still run
         return {"error": f"{type(exc).__name__}: {exc}"[:300]}
 
 
-def open_regular(path):
+def open_regular(path: str) -> BinaryIO | None:
     *directories, name = path[1:].split("/")
     flags = os.O_PATH | os.O_NOFOLLOW
     parent = os.open("/", flags | os.O_DIRECTORY)
@@ -70,7 +82,7 @@ def open_regular(path):
         os.close(leaf)
 
 
-def file_metadata(path):
+def file_metadata(path: str) -> FileMetadata | None:
     file = open_regular(path)
     if file is None:
         return None
@@ -88,12 +100,14 @@ def file_metadata(path):
     }
 
 
-def deployed_files(paths=DEPLOYED_FILE_PATHS):
+def deployed_files(
+    paths: Iterable[str] = DEPLOYED_FILE_PATHS,
+) -> dict[str, dict[str, FileMetadata | None]]:
     return {"files": {path: file_metadata(path) for path in paths}}
 
 
-def disk():
-    out = {}
+def disk() -> dict[str, dict[str, int | float]]:
+    out: dict[str, dict[str, int | float]] = {}
     for path in DISK_PATHS:
         if os.path.exists(path):
             usage = shutil.disk_usage(path)
@@ -105,7 +119,7 @@ def disk():
     return out
 
 
-def memory():
+def memory() -> dict[str, int | float]:
     info = {}
     with open("/proc/meminfo") as fh:
         for line in fh:
@@ -122,26 +136,47 @@ def memory():
     }
 
 
-def load():
+def load() -> dict[str, int | float | None]:
     with open("/proc/loadavg") as fh:
         one, five, fifteen = (float(x) for x in fh.read().split()[:3])
     with open("/proc/uptime") as fh:
         uptime = float(fh.read().split()[0])
-    return {"load1": one, "load5": five, "load15": fifteen, "cpus": os.cpu_count(), "uptime_seconds": int(uptime)}
+    return {
+        "load1": one,
+        "load5": five,
+        "load15": fifteen,
+        "cpus": os.cpu_count(),
+        "uptime_seconds": int(uptime),
+    }
 
 
 ACCEPTED = re.compile(r"Accepted (\S+) for (\S+) from (\S+) port \d+")
-FAILED = re.compile(r"Failed \S+ for (?:invalid user )?(\S+) from (\S+)|Invalid user (\S+) from (\S+)")
+FAILED = re.compile(
+    r"Failed \S+ for (?:invalid user )?(\S+) from (\S+)|Invalid user (\S+) from (\S+)"
+)
 
 
-def ssh_logins():
+def ssh_logins() -> dict[str, object]:
     code, out, err = run(
-        ["journalctl", "-u", "ssh", "--since", "-24h", "--no-pager", "-o", "json", "--output-fields", "MESSAGE,__REALTIME_TIMESTAMP"],
+        [
+            "journalctl",
+            "-u",
+            "ssh",
+            "--since",
+            "-24h",
+            "--no-pager",
+            "-o",
+            "json",
+            "--output-fields",
+            "MESSAGE,__REALTIME_TIMESTAMP",
+        ],
         timeout=30,
     )
     if code != 0:
         return {"error": err}
-    accepted, failed, failed_sources = [], 0, {}
+    accepted = []
+    failed = 0
+    failed_sources: dict[str, int] = {}
     for line in out.splitlines():
         entry = json.loads(line)
         message = entry.get("MESSAGE")
@@ -149,12 +184,14 @@ def ssh_logins():
             continue
         match = ACCEPTED.search(message)
         if match:
-            accepted.append({
-                "time": int(entry["__REALTIME_TIMESTAMP"]) // 1_000_000,
-                "method": match.group(1),
-                "user": match.group(2),
-                "from": match.group(3),
-            })
+            accepted.append(
+                {
+                    "time": int(entry["__REALTIME_TIMESTAMP"]) // 1_000_000,
+                    "method": match.group(1),
+                    "user": match.group(2),
+                    "from": match.group(3),
+                }
+            )
             continue
         match = FAILED.search(message)
         if match:
@@ -171,18 +208,23 @@ def ssh_logins():
     }
 
 
-def key_fingerprints(path):
+def key_fingerprints(path: str) -> list[str]:
     code, out, _ = run(["ssh-keygen", "-lf", path])
     if code != 0:
         return []
-    return [" ".join(line.split()[:2] + line.split()[-1:]) for line in out.splitlines() if line.strip()]
+    return [
+        " ".join(parts[:2] + parts[-1:]) for line in out.splitlines() if (parts := line.split())
+    ]
 
 
-def users():
-    login_users, keys = [], {}
+def users() -> dict[str, object]:
+    login_users = []
+    keys: dict[str, list[str]] = {}
     for entry in pwd.getpwall():
         if not entry.pw_shell.endswith(LOGIN_SHELLS_EXCLUDED):
-            login_users.append({"name": entry.pw_name, "uid": entry.pw_uid, "shell": entry.pw_shell})
+            login_users.append(
+                {"name": entry.pw_name, "uid": entry.pw_uid, "shell": entry.pw_shell}
+            )
         for name in ("authorized_keys", "authorized_keys2"):
             path = os.path.join(entry.pw_dir, ".ssh", name)
             if os.path.isfile(path):
@@ -190,7 +232,7 @@ def users():
     return {"login_users": login_users, "authorized_keys": keys}
 
 
-def listening():
+def listening() -> dict[str, str | list[str]]:
     code, out, err = run(["ss", "-H", "-ltnu"])
     if code != 0:
         return {"error": err}
@@ -202,9 +244,13 @@ def listening():
     return {"sockets": sorted(sockets)}
 
 
-def firewall():
+def firewall() -> dict[str, bool | int | str | None]:
     code, out, err = run(["nft", "list", "table", "inet", "public_ingress"])
-    return {"public_ingress_loaded": code == 0, "rule_lines": len(out.splitlines()) if code == 0 else 0, "error": err if code else None}
+    return {
+        "public_ingress_loaded": code == 0,
+        "rule_lines": len(out.splitlines()) if code == 0 else 0,
+        "error": err if code else None,
+    }
 
 
 JOBS_SQL = f"""
@@ -228,12 +274,27 @@ SELECT jsonb_build_object(
 """
 
 
-def scheduled_jobs():
+def scheduled_jobs() -> object:
     code, out, err = run(
-        ["docker", "exec", JOBS_DB_CONTAINER, "psql", "-X", "-q", "-At",
-         "-v", "ON_ERROR_STOP=1", "-U", JOBS_DB_ROLE, "-d", JOBS_DB_NAME,
-         "-c", "SET default_transaction_read_only = on; SET statement_timeout = '10s';",
-         "-c", JOBS_SQL],
+        [
+            "docker",
+            "exec",
+            JOBS_DB_CONTAINER,
+            "psql",
+            "-X",
+            "-q",
+            "-At",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            JOBS_DB_ROLE,
+            "-d",
+            JOBS_DB_NAME,
+            "-c",
+            "SET default_transaction_read_only = on; SET statement_timeout = '10s';",
+            "-c",
+            JOBS_SQL,
+        ],
         timeout=30,
     )
     if code != 0:
@@ -241,7 +302,7 @@ def scheduled_jobs():
     return json.loads(out)
 
 
-def main():
+def main() -> None:
     started = time.time()
     result = {
         "host": os.uname().nodename,

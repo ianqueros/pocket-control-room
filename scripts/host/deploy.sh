@@ -2,12 +2,30 @@
 set +x
 set -euo pipefail
 umask 077
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
 if (( $# > 1 )) || [[ $# == 1 && $1 != test-alert ]]; then
   printf 'Usage: %s [test-alert]\n' "$0" >&2
   exit 2
 fi
+
+require_version() {
+  local name="$1" minimum="$2" version
+  shift 2
+  if ! version=$("$@" 2>/dev/null) || [[ -z "$version" ]]; then
+    printf 'Pocket requires %s %s or newer; could not read its version. Check that Docker is installed and running.\n' \
+      "$name" "$minimum" >&2
+    return 1
+  fi
+  if [[ ! "$version" =~ ^v?([0-9]+\.[0-9]+(\.[0-9]+)?) ]] ||
+    [[ $(printf '%s\n%s\n' "${BASH_REMATCH[1]}" "$minimum" | sort -V | head -n 1) != "$minimum" ]]; then
+    printf 'Pocket requires %s %s or newer (found %s).\n' "$name" "$minimum" "$version" >&2
+    return 1
+  fi
+}
+
+require_version "Docker Engine" 28.0 docker version --format '{{.Server.Version}}'
+require_version "Docker Compose" 2.33.1 docker compose version --short
 
 config_dir="$HOME/.config/pocket"
 mkdir -p -- "$config_dir"
@@ -24,17 +42,21 @@ require_secret_file() {
   fi
 }
 
-read_secret() {
-  local name="$1" path="$config_dir/$1" tmp value
+ensure_secret_file() {
+  local name="$1" path="$config_dir/$1" tmp
   if [[ ! -e "$path" && ! -L "$path" ]]; then
     (
-      tmp=$(mktemp -- "$config_dir/.$name.XXXXXX")
+      tmp=$(mktemp -- "$config_dir/.$name.XXXXXX") || exit
       trap 'rm -f -- "$tmp"' EXIT
-      openssl rand -hex 32 > "$tmp"
-      ln -T -- "$tmp" "$path"
-    )
+      openssl rand -hex 32 > "$tmp" && ln -T -- "$tmp" "$path"
+    ) || return
   fi
   require_secret_file "$name"
+}
+
+read_secret() {
+  local name="$1" path="$config_dir/$1" value
+  ensure_secret_file "$name" || return
   value=$(<"$path")
   if [[ -z "$value" || "$value" == *$'\n'* ]]; then
     printf 'Pocket requires a nonempty, single-line secret in %s\n' "$path" >&2
@@ -45,6 +67,9 @@ read_secret() {
 
 POCKET_DB_PASSWORD=$(read_secret db-password)
 POCKET_WORKER_TOKEN=$(read_secret worker-token)
+ensure_secret_file gateway-proof
+gateway_hash=$(sha256sum < "$config_dir/gateway-proof")
+export POCKET_GATEWAY_PROOF_REVISION="${gateway_hash%% *}"
 for name in telegram_bot_token telegram_chat_id resend_api_key; do
   require_secret_file "$name"
 done
@@ -53,7 +78,7 @@ POCKET_OWNER_LOGIN=$(tailscale status --json | jq -er '.Self.UserID as $id | .Us
 export POCKET_DB_PASSWORD POCKET_OWNER_LOGIN POCKET_WORKER_TOKEN
 export POCKET_TASKS_DIR="${POCKET_TASKS_DIR:?set POCKET_TASKS_DIR to the task tree}"
 export POCKET_MANIFEST_DIR="${POCKET_MANIFEST_DIR:?set POCKET_MANIFEST_DIR to the deployed files manifest directory}"
-export POCKET_CHECKS_FILE="${POCKET_CHECKS_FILE:-$PWD/checks.yaml}"
+export POCKET_CHECKS_FILE="${POCKET_CHECKS_FILE:-$PWD/checks.json}"
 checks_hash=$(sha256sum < "$POCKET_CHECKS_FILE")
 export POCKET_CHECKS_REVISION="${checks_hash%% *}"
 [[ -f alerts.json ]] || { printf 'Copy alerts.example.json to alerts.json and edit it\n' >&2; exit 1; }

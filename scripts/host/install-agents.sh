@@ -120,7 +120,7 @@ staged+=("$unit_tmp")
 install -m 0644 -T -- "$script_dir/$unit" "$unit_tmp"
 binary_tmp=$(mktemp -- "$binary.XXXXXXXX")
 staged+=("$binary_tmp")
-(cd -- "$script_dir/../agents" && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$binary_tmp" .)
+(cd -- "$script_dir/../../agents" && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$binary_tmp" .)
 chmod 0755 -- "$binary_tmp"
 
 updated=false
@@ -140,7 +140,7 @@ service_updated=$updated
 mkdir -p -- "$extension_dir"
 extension_tmp=$(mktemp -- "$extension_target.XXXXXXXX")
 staged+=("$extension_tmp")
-install -m 0644 -T -- "$script_dir/../agents/omp-extension/pocket-agents-draft.ts" "$extension_tmp"
+install -m 0644 -T -- "$script_dir/../../agents/omp-extension/pocket-agents-draft.ts" "$extension_tmp"
 publish_if_changed "$extension_tmp" "$extension_target" 644
 updated=$service_updated
 systemctl --user daemon-reload

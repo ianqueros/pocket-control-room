@@ -1,19 +1,19 @@
 import hashlib
 import json
 import os
-from pathlib import Path
 import runpy
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 COLLECTOR = Path(__file__).resolve().with_name("pocket-collect")
-LOCAL_JOB = COLLECTOR.parent.parent / "scripts" / "pocket-deployed-files"
+LOCAL_JOB = COLLECTOR.parent.parent / "scripts" / "host" / "pocket-deployed-files"
 
 
 class DeployedFilesTest(unittest.TestCase):
-    def test_reports_only_regular_files_without_following_links(self):
+    def test_reports_only_regular_files_without_following_links(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             regular = root / "regular"
@@ -33,7 +33,7 @@ class DeployedFilesTest(unittest.TestCase):
                 root / "fifo",
                 root,
             ]
-            metadata = {
+            metadata: dict[str, int | str] = {
                 "sha256": hashlib.sha256(content).hexdigest(),
                 "size": len(content),
                 "mode": "0640",
@@ -47,9 +47,11 @@ class DeployedFilesTest(unittest.TestCase):
                         str(path) if script == COLLECTOR else f"~owner/path-{i}"
                         for i, path in enumerate(paths)
                     ]
-                    expected = dict.fromkeys(keys)
+                    expected: dict[str, dict[str, int | str] | None] = dict.fromkeys(keys)
                     expected[keys[0]] = metadata
-                    report_paths = keys if script == COLLECTOR else dict(zip(keys, map(str, paths)))
+                    report_paths: list[str] | dict[str, str] = keys
+                    if script == LOCAL_JOB:
+                        report_paths = dict(zip(keys, map(str, paths), strict=True))
                     # A timeout also catches regressions that open the FIFO for data.
                     invocation = subprocess.run(
                         [
@@ -68,7 +70,7 @@ class DeployedFilesTest(unittest.TestCase):
                     )
                     self.assertEqual(json.loads(invocation.stdout), {"files": expected})
 
-    def test_open_file_stays_pinned_after_atomic_replacement(self):
+    def test_open_file_stays_pinned_after_atomic_replacement(self) -> None:
         for script in (COLLECTOR, LOCAL_JOB):
             with self.subTest(script=script.name), TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -82,7 +84,7 @@ class DeployedFilesTest(unittest.TestCase):
                 later = job["file_metadata"](str(managed))
                 self.assertEqual(later["sha256"], hashlib.sha256(b"replacement inode").hexdigest())
 
-    def test_local_path_list_refuses_parent_traversal(self):
+    def test_local_path_list_refuses_parent_traversal(self) -> None:
         parse_paths = runpy.run_path(str(LOCAL_JOB))["parse_paths"]
         self.assertEqual(
             parse_paths("~owner/.config/example\n"),
