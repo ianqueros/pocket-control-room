@@ -40,6 +40,7 @@ function ConversationMessages({ page }: { page: MessagesPage }) {
   const following = useRef(true);
   const previous = useRef<typeof page | null>(null);
   const height = useRef(0);
+  const clientHeight = useRef(0);
   useLayoutEffect(() => {
     const area = list.current;
     if (!area) return;
@@ -60,6 +61,7 @@ function ConversationMessages({ page }: { page: MessagesPage }) {
     const area = list.current;
     if (!area) return;
     const resized = new ResizeObserver(() => {
+      clientHeight.current = area.clientHeight;
       if (following.current) area.scrollTop = area.scrollHeight;
     });
     resized.observe(area);
@@ -76,6 +78,9 @@ function ConversationMessages({ page }: { page: MessagesPage }) {
       className="relative h-0 min-h-32 grow overflow-y-auto overscroll-contain px-1"
       onScroll={(event) => {
         const area = event.currentTarget;
+        // WebKit can fire scroll for a shrink (the composer grew) before ResizeObserver runs;
+        // that is layout, not the reader leaving the latest messages.
+        if (area.clientHeight !== clientHeight.current) return;
         following.current = area.scrollHeight - area.scrollTop - area.clientHeight < 40;
       }}
     >
