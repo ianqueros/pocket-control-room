@@ -20,4 +20,4 @@ COPY src/ src/
 COPY --chmod=0755 pocket /usr/local/bin/pocket
 USER 10001:10001
 EXPOSE 8080
-CMD ["sh", "-ec", "alembic upgrade head; exec uvicorn api.api:create_app --factory --host 0.0.0.0 --port 8080 --no-proxy-headers --no-access-log --ws none"]
+CMD ["sh", "-ec", "alembic upgrade head; exec uvicorn pocket.api.main:create_app --factory --host 0.0.0.0 --port 8080 --no-proxy-headers --no-access-log --ws none"]

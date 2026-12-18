@@ -10,11 +10,11 @@ import pytest
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from shared.core.checks import Evidence, ProbeStatus
-from shared.core.config import Settings
-from shared.core.database import checks
-from shared.core.database.models import CheckResult
-from shared.core.database.session import create_engine
+from pocket.config import Settings
+from pocket.domain.checks import Evidence, ProbeStatus, load_definitions
+from pocket.store import checks
+from pocket.store.models import CheckResult
+from pocket.store.session import create_engine
 
 type HttpServer = Callable[[], AbstractAsyncContextManager[httpx.AsyncClient]]
 
@@ -190,6 +190,15 @@ async def test_debounce_stale_board_and_cursor_history(
             -3::-1
         ]
         assert older["status"] == "pending"
+
+
+def test_catalog_error_names_check_with_an_inapplicable_setting(checks_file: Path) -> None:
+    definition = check_definition("web-port")
+    definition.update(type="tcp", target="web.example.test:443", expected_statuses=[200])
+    write_catalog(checks_file, definition)
+
+    with pytest.raises(ValueError, match=r"check 'web-port' rejects 'expected_statuses'"):
+        load_definitions(checks_file)
 
 
 async def test_catalog_reload_retires_checks_and_preserves_run_state(

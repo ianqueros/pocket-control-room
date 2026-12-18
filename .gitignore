@@ -12,4 +12,5 @@ test-results/
 
 # Local configuration; start from the *.example.* files.
 /checks.yaml
+/checks.json
 /alerts.json

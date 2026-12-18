@@ -6,14 +6,14 @@ from sqlalchemy.engine import URL, Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import context
-from shared.core.config import Settings
-from shared.core.database.auth_models import AuthAccount
+from pocket.config import Settings
+from pocket.store.models import Base
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-target_metadata = AuthAccount.metadata
+target_metadata = Base.metadata
 
 
 def run_migrations_offline(url: URL) -> None:

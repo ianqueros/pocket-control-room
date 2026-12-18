@@ -26,7 +26,7 @@ services:
 
   server:
     build: ./server
-    user: "${POCKET_CONFIG_UID:?use scripts/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/deploy.sh}"
+    user: "${POCKET_CONFIG_UID:?use scripts/host/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/host/deploy.sh}"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -49,10 +49,11 @@ services:
       pocket.checks-sha256: ${POCKET_CHECKS_REVISION:-}
       pocket.alerts-sha256: ${POCKET_ALERTS_REVISION:-}
       pocket.reports-sha256: ${POCKET_REPORT_HASHES_REVISION:-}
+      pocket.gateway-proof-sha256: ${POCKET_GATEWAY_PROOF_REVISION:-}
     volumes:
       - type: bind
-        source: ${POCKET_CHECKS_FILE:-./checks.yaml}
-        target: /app/checks.yaml
+        source: ${POCKET_CHECKS_FILE:-./checks.json}
+        target: /app/checks.json
         read_only: true
         bind:
           create_host_path: false
@@ -63,26 +64,32 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/telegram_bot_token
+        source: ${POCKET_CONFIG_DIR:?use scripts/host/deploy.sh}/telegram_bot_token
         target: /run/pocket-alerts/telegram_bot_token
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/telegram_chat_id
+        source: ${POCKET_CONFIG_DIR:?use scripts/host/deploy.sh}/telegram_chat_id
         target: /run/pocket-alerts/telegram_chat_id
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/resend_api_key
+        source: ${POCKET_CONFIG_DIR:?use scripts/host/deploy.sh}/resend_api_key
         target: /run/pocket-alerts/resend_api_key
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/report-token-hashes.json
+        source: ${POCKET_CONFIG_DIR:?use scripts/host/deploy.sh}/report-token-hashes.json
         target: /run/pocket-report-token-hashes.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${POCKET_CONFIG_DIR:?use scripts/host/deploy.sh}/gateway-proof
+        target: /run/pocket-gateway-proof
         read_only: true
         bind:
           create_host_path: false
@@ -90,7 +97,7 @@ services:
 
   worker:
     build: ./worker
-    user: "${POCKET_CONFIG_UID:?use scripts/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/deploy.sh}"
+    user: "${POCKET_CONFIG_UID:?use scripts/host/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/host/deploy.sh}"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -103,7 +110,7 @@ services:
       POCKET_COLLECTOR_KEY_FILE: /run/pocket-collector/key
     volumes:
       - type: bind
-        source: ${POCKET_CONFIG_DIR:?use scripts/deploy.sh}/collector-key
+        source: ${POCKET_CONFIG_DIR:?use scripts/host/deploy.sh}/collector-key
         target: /run/pocket-collector/key
         read_only: true
         bind:
@@ -136,7 +143,7 @@ services:
 
   app:
     build: ./app
-    user: "10001:10001"
+    user: "${POCKET_CONFIG_UID:?use scripts/host/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/host/deploy.sh}"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -145,14 +152,31 @@ services:
       POCKET_OWNER_LOGIN: ${POCKET_OWNER_LOGIN:?export POCKET_OWNER_LOGIN}
       POCKET_SERVER_BASE_URL: http://server:8080
       POCKET_TASKS_BASE_URL: ${POCKET_TASKS_BASE_URL:-http://tasks:8080}
+      # Do not accept Tailscale identity from containers on the backend services network.
+      POCKET_INGRESS_HOST: pocket-gateway-ingress
       POCKET_PUBLIC_ORIGIN: ${POCKET_PUBLIC_ORIGIN:-https://pocket.example.com}
       POCKET_PRIVATE_ORIGIN: ${POCKET_PRIVATE_ORIGIN:-https://pocket.example.com:8443}
+    labels:
+      pocket.gateway-proof-sha256: ${POCKET_GATEWAY_PROOF_REVISION:-}
+    volumes:
+      - type: bind
+        source: ${POCKET_CONFIG_DIR:?use scripts/host/deploy.sh}/gateway-proof
+        target: /run/pocket-gateway-proof
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
       - "127.0.0.1:${POCKET_HTTP_PORT:-18476}:8080"
       - "127.0.0.1:${POCKET_PUBLIC_HTTP_PORT:-18477}:8081"
-    networks: [services]
+    networks:
+      ingress:
+        # Select this endpoint for published ports; the gateway only listens here.
+        gw_priority: 1
+        aliases: [pocket-gateway-ingress]
+      services:
 
 networks:
+  ingress:
   services:
   probes:
   database:

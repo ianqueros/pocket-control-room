@@ -6,7 +6,7 @@ from uuid import UUID
 import httpx
 from pydantic import JsonValue
 
-from shared.core.checks import Evidence, ProbeStatus
+from pocket.domain.checks import Evidence, ProbeStatus
 from tests.conftest import FakeProviders, running_http_server
 from tests.test_alerts import ManualClock, messages, submit, wait_for_messages
 from tests.test_checks import (
@@ -145,7 +145,7 @@ async def statuses(client: httpx.AsyncClient, owner: str, prefix: str) -> dict[s
 
 
 async def test_collector_thresholds_and_stale_results(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -252,7 +252,7 @@ async def test_collector_thresholds_and_stale_results(
 
 
 async def test_accept_only_the_current_valid_baseline_and_keep_it_on_restart(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -332,7 +332,7 @@ async def test_accept_only_the_current_valid_baseline_and_keep_it_on_restart(
 
 
 async def test_individual_failed_jobs_notify_once_and_do_not_recover_when_they_age_out(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,

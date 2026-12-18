@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from shared.core.checks import Evidence, ProbeStatus
+from pocket.domain.checks import Evidence, ProbeStatus
 from tests.conftest import FakeProviders, running_http_server
 from tests.test_alerts import ManualClock, long_check, messages, read_board, wait_for_messages
 from tests.test_checks import (
@@ -63,7 +63,7 @@ async def post_result(
 
 
 async def test_canary_outage_alerts_once_and_does_not_mutate_target_incidents(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -166,7 +166,7 @@ async def test_canary_outage_alerts_once_and_does_not_mutate_target_incidents(
 @pytest.mark.parametrize("has_canary", [False, True])
 async def test_missing_or_expired_canary_does_not_hide_failure(
     has_canary: bool,
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     owner_login: str,
     worker_token: str,

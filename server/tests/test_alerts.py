@@ -8,13 +8,12 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
-from api.api import create_app
-from shared.core.alerts import IncidentView
-from shared.core.checks import Evidence, ProbeStatus
-from shared.core.config import Settings
-from shared.core.database.models import AlertChange, Incident, Installation
-from shared.core.database.session import create_engine
-from tests.conftest import FakeProviders, ProviderRequest, running_asgi, running_http_server
+from pocket.config import Settings
+from pocket.domain.alerts import IncidentView
+from pocket.domain.checks import Evidence, ProbeStatus
+from pocket.store.models import AlertChange, Incident, Installation
+from pocket.store.session import create_engine
+from tests.conftest import FakeProviders, ProviderRequest, running_http_server
 from tests.test_checks import (
     check_definition,
     owner_headers,
@@ -45,11 +44,9 @@ async def running_resume_server(
     clock: ManualClock, *, poll_seconds: float = 0.02
 ) -> AsyncIterator[httpx.AsyncClient]:
     # Suspending the test host would stop the test runner too. Inject only the clocks.
-    app = create_app(
+    async with running_http_server(
         clock=clock, poll_seconds=poll_seconds, suspension_time=lambda: clock.suspended_seconds
-    )
-    async with running_asgi(app) as client:
-        client.headers["X-Pocket-Zone"] = "private"
+    ) as client:
         yield client
 
 
@@ -147,86 +144,153 @@ async def assert_no_open_alerts(*check_ids: str) -> None:
         await engine.dispose()
 
 
-async def test_debounced_incident_evidence_reminder_and_recovery(
-    isolated_schedule: None,
+DEBOUNCED_CHECK = "alert-readiness"
+FAST_PROBE = "fast-probe"
+SLOW_PROBE = "slow-probe"
+ACTIVE_PROBE = "working-probe"
+REFRESHED_PROBE = "refreshed-hourly-probe"
+
+
+@pytest.fixture
+def alert_clock() -> ManualClock:
+    return ManualClock("2026-01-02T13:00:00Z")
+
+
+@pytest.fixture
+async def debounced_client(
+    isolated_db: None,
     checks_file: Path,
+    fake_providers: FakeProviders,
+    alert_clock: ManualClock,
+) -> AsyncIterator[httpx.AsyncClient]:
+    write_catalog(checks_file, long_check(DEBOUNCED_CHECK, threshold=2, duration=None))
+    async with running_http_server(clock=alert_clock) as client:
+        yield client
+
+
+async def open_debounced_incident(
+    client: httpx.AsyncClient, token: str, clock: ManualClock, evidence: Evidence | None = None
+) -> None:
+    await submit(client, token, DEBOUNCED_CHECK, clock, "fail")
+    for _ in range(2):
+        clock.advance(60)
+        await submit(client, token, DEBOUNCED_CHECK, clock, "fail")
+    clock.advance(60)
+    await submit(client, token, DEBOUNCED_CHECK, clock, "fail", evidence)
+
+
+async def test_failure_debounce_keeps_pending_probe_off_incident_board(
+    debounced_client: httpx.AsyncClient,
+    alert_clock: ManualClock,
     fake_providers: FakeProviders,
     owner_login: str,
     worker_token: str,
 ) -> None:
-    check = "alert-readiness"
-    write_catalog(checks_file, long_check(check, threshold=2, duration=None))
-    clock = ManualClock("2026-01-02T13:00:00Z")
-    async with running_http_server(clock=clock) as client:
-        await submit(client, worker_token, check, clock, "fail")
-        assert (await read_board(client, owner_login)).json()["incidents"] == []
-        for _ in range(2):
-            clock.advance(60)
-            await submit(client, worker_token, check, clock, "fail")
-        board = await client.get("/api/checks", headers=owner_headers(owner_login))
-        assert board.json()["status"] == "ok"
-        detail = await client.get(f"/api/checks/{check}", headers=owner_headers(owner_login))
-        assert detail.json()["status"] == "pending"
-        started = datetime.fromisoformat(detail.json()["pending_since"])
-        assert started == clock() - timedelta(minutes=2)
-        assert (await read_board(client, owner_login)).json()["incidents"] == []
-        assert not fake_providers.requests
-        clock.advance(60)
-        first: Evidence = {"http_status": 503}
-        await submit(client, worker_token, check, clock, "fail", first)
-        opened_at = clock()
-        clock.advance(120)
-        opened = await wait_for_messages(fake_providers, "Opened (1)", 2)
-        assert {item.channel for item in opened} == {"email", "telegram"}
-        assert all(f"/checks/{check}" in item.message for item in opened)
-        assert all("Probe reported fail" in item.message for item in opened)
-        assert next(item for item in opened if item.channel == "telegram").body["chat_id"] == "456"
-        email = next(item for item in opened if item.channel == "email")
-        assert email.authorization == "Bearer test-resend-key"
-        assert email.body["to"] == ["owner@example.com"]
+    client = debounced_client
+    await submit(client, worker_token, DEBOUNCED_CHECK, alert_clock, "fail")
+    assert (await read_board(client, owner_login)).json()["incidents"] == []
+    for _ in range(2):
+        alert_clock.advance(60)
+        await submit(client, worker_token, DEBOUNCED_CHECK, alert_clock, "fail")
+    board = await client.get("/api/checks", headers=owner_headers(owner_login))
+    assert board.json()["status"] == "ok"
+    detail = await client.get(f"/api/checks/{DEBOUNCED_CHECK}", headers=owner_headers(owner_login))
+    assert detail.json()["status"] == "pending"
+    started = datetime.fromisoformat(detail.json()["pending_since"])
+    assert started == alert_clock() - timedelta(minutes=2)
+    assert (await read_board(client, owner_login)).json()["incidents"] == []
+    assert not fake_providers.requests
 
-        clock.advance(1)
-        last: Evidence = {"http_status": 504}
-        await submit(client, worker_token, check, clock, "fail", last)
-        clock.advance(1)
-        await submit(client, worker_token, check, clock, "warn")
-        (incident,) = (await read_board(client, owner_login)).json()["incidents"]
-        assert incident["closed_at"] is None
-        assert datetime.fromisoformat(incident["opened_at"]) == opened_at
-        assert incident["first_problem"]["evidence"] == first
-        assert incident["last_problem"]["evidence"] == last
-        clock.now = opened_at + timedelta(days=1, seconds=-1)
-        await asyncio.sleep(0.12)
-        assert not messages(fake_providers, "Still open (1)")
-        clock.advance(1)
-        await wait_for_reminder_window(clock, 1)
-        assert not messages(fake_providers, "Still open (1)")
-        clock.advance(120)
-        await wait_for_messages(fake_providers, "Still open (1)", 2)
-        clock.advance(62)
-        await submit(client, worker_token, check, clock, "ok")
-        clock.advance(299)
-        await submit(client, worker_token, check, clock, "ok")
-        assert not messages(fake_providers, "Recovered (")
-        assert len((await read_board(client, owner_login)).json()["incidents"]) == 1
-        clock.advance(1)
-        await submit(client, worker_token, check, clock, "ok")
-        closed_at = clock()
-        clock.advance(120)
-        recovered = await wait_for_messages(fake_providers, "Recovered (1)", 2)
-        assert all("OK after 1d 8m): Probe reported ok" in item.message for item in recovered)
-        assert (await read_board(client, owner_login)).json()["incidents"] == []
-        detail = await client.get(f"/api/checks/{check}", headers=owner_headers(owner_login))
-        (saved,) = detail.json()["incidents"]
-        assert saved["id"] == incident["id"]
-        assert saved["last_problem"]["evidence"] == last
-        assert datetime.fromisoformat(saved["closed_at"]) == closed_at
-    assert len(messages(fake_providers, "Opened (1)")) == 2
+
+async def test_opened_probe_alert_includes_details_on_both_channels(
+    debounced_client: httpx.AsyncClient,
+    alert_clock: ManualClock,
+    fake_providers: FakeProviders,
+    worker_token: str,
+) -> None:
+    await open_debounced_incident(debounced_client, worker_token, alert_clock)
+    alert_clock.advance(120)
+    opened = await wait_for_messages(fake_providers, "Opened (1)", 2)
+    assert {item.channel for item in opened} == {"email", "telegram"}
+    assert all(f"/checks/{DEBOUNCED_CHECK}" in item.message for item in opened)
+    assert all("Probe reported fail" in item.message for item in opened)
+    assert next(item for item in opened if item.channel == "telegram").body["chat_id"] == "456"
+    email = next(item for item in opened if item.channel == "email")
+    assert email.authorization == "Bearer test-resend-key"
+    assert email.body["to"] == ["owner@example.com"]
+
+
+async def test_open_incident_reminder_waits_a_day_and_uses_a_grouping_window(
+    debounced_client: httpx.AsyncClient,
+    alert_clock: ManualClock,
+    fake_providers: FakeProviders,
+    worker_token: str,
+) -> None:
+    await open_debounced_incident(debounced_client, worker_token, alert_clock)
+    opened_at = alert_clock()
+    alert_clock.advance(120)
+    await wait_for_messages(fake_providers, "Opened (1)", 2)
+
+    alert_clock.now = opened_at + timedelta(days=1, seconds=-1)
+    await wait_for_alert_poll(alert_clock)
+    assert not messages(fake_providers, "Still open (1)")
+    alert_clock.advance(1)
+    await wait_for_reminder_window(alert_clock, 1)
+    assert not messages(fake_providers, "Still open (1)")
+    alert_clock.advance(120)
+    await wait_for_messages(fake_providers, "Still open (1)", 2)
+    alert_clock.advance(120)
+    await wait_for_alert_poll(alert_clock)
     assert len(messages(fake_providers, "Still open (1)")) == 2
 
 
+async def test_recovered_incident_preserves_failure_evidence_and_requires_stable_success(
+    debounced_client: httpx.AsyncClient,
+    alert_clock: ManualClock,
+    fake_providers: FakeProviders,
+    owner_login: str,
+    worker_token: str,
+) -> None:
+    client, clock = debounced_client, alert_clock
+    first: Evidence = {"http_status": 503}
+    await open_debounced_incident(client, worker_token, clock, first)
+    opened_at = clock()
+    clock.advance(120)
+    await wait_for_messages(fake_providers, "Opened (1)", 2)
+    clock.advance(1)
+    last: Evidence = {"http_status": 504}
+    await submit(client, worker_token, DEBOUNCED_CHECK, clock, "fail", last)
+    clock.advance(1)
+    await submit(client, worker_token, DEBOUNCED_CHECK, clock, "warn")
+    (incident,) = (await read_board(client, owner_login)).json()["incidents"]
+    assert incident["closed_at"] is None
+    assert datetime.fromisoformat(incident["opened_at"]) == opened_at
+    assert incident["first_problem"]["evidence"] == first
+    assert incident["last_problem"]["evidence"] == last
+
+    clock.now = opened_at + timedelta(days=1, seconds=182)
+    await submit(client, worker_token, DEBOUNCED_CHECK, clock, "ok")
+    clock.advance(299)
+    await submit(client, worker_token, DEBOUNCED_CHECK, clock, "ok")
+    assert not messages(fake_providers, "Recovered (")
+    assert len((await read_board(client, owner_login)).json()["incidents"]) == 1
+    clock.advance(1)
+    await submit(client, worker_token, DEBOUNCED_CHECK, clock, "ok")
+    closed_at = clock()
+    clock.advance(120)
+    recovered = await wait_for_messages(fake_providers, "Recovered (1)", 2)
+    assert all("OK after 1d 8m): Probe reported ok" in item.message for item in recovered)
+    assert (await read_board(client, owner_login)).json()["incidents"] == []
+    detail = await client.get(f"/api/checks/{DEBOUNCED_CHECK}", headers=owner_headers(owner_login))
+    (saved,) = detail.json()["incidents"]
+    assert saved["id"] == incident["id"]
+    assert saved["last_problem"]["evidence"] == last
+    assert datetime.fromisoformat(saved["closed_at"]) == closed_at
+    assert len(messages(fake_providers, "Opened (1)")) == 2
+
+
 async def test_worker_silence_and_individual_stale_grace(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -276,28 +340,27 @@ async def test_worker_silence_and_individual_stale_grace(
         await wait_for_messages(fake_providers, "Worker is reporting", 2)
 
 
-@pytest.mark.parametrize("gap", ["reboot", "suspend", "worker"])
-async def test_probe_stale_deadlines_after_gap(
-    isolated_schedule: None,
+@pytest.fixture
+async def resumed_probes(
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
     worker_token: str,
+    alert_clock: ManualClock,
     gap: str,
-) -> None:
-    fast, slow, active = "fast-probe", "slow-probe", "working-probe"
-    refreshed = "refreshed-hourly-probe"
+) -> AsyncIterator[httpx.AsyncClient]:
     write_catalog(
         checks_file,
-        check_definition(fast, interval=60),
-        check_definition(slow, interval=3600),
-        check_definition(active, interval=60),
-        check_definition(refreshed, interval=3600),
+        check_definition(FAST_PROBE, interval=60),
+        check_definition(SLOW_PROBE, interval=3600),
+        check_definition(ACTIVE_PROBE, interval=60),
+        check_definition(REFRESHED_PROBE, interval=3600),
     )
-    clock = ManualClock("2026-01-02T13:00:00Z")
+    clock = alert_clock
     async with AsyncExitStack() as stack:
         client = await stack.enter_async_context(running_resume_server(clock))
-        for check in (fast, slow, active, refreshed):
+        for check in (FAST_PROBE, SLOW_PROBE, ACTIVE_PROBE, REFRESHED_PROBE):
             await submit(client, worker_token, check, clock, "ok")
 
         gap_seconds = 8 * 3600
@@ -310,76 +373,104 @@ async def test_probe_stale_deadlines_after_gap(
             await wait_for_alert_poll(clock)
         else:
             clock.advance(300)
-            worker = await wait_for_incident(client, owner_login)
-            assert worker.check_id == "pocket-worker"
+            worker = await wait_for_incident(client, owner_login, "pocket-worker")
             assert worker.first_problem.summary == "Worker not reporting"
             assert worker.opened_at == clock()
             clock.advance(gap_seconds - 300)
             await wait_for_alert_poll(clock)
+        yield client
 
-        resumed = clock()
-        if gap != "worker":
-            # Let maintenance run before any post. The first result arrives at the fast
-            # check's deadline, and must not restart a known reboot/suspend grace.
-            clock.advance(179)
-            await wait_for_alert_poll(clock)
-            assert (await read_board(client, owner_login)).json()["incidents"] == []
-            for check in (fast, slow):
-                detail = await client.get(
-                    f"/api/checks/{check}", headers=owner_headers(owner_login)
-                )
-                assert detail.json()["status"] == "ok"
-            await assert_no_open_alerts(fast, slow, "pocket-worker")
-            clock.advance(1)
-        else:
-            await assert_no_open_alerts(fast, slow)
-            await submit(client, worker_token, active, clock, "ok")
-            clock.advance(179)
-            await submit(client, worker_token, active, clock, "ok")
-            await wait_for_alert_poll(clock)
-            assert await incident_ids(client, owner_login) == {"pocket-worker"}
-            await assert_no_open_alerts(fast, slow)
-            clock.advance(1)
 
-        await submit(client, worker_token, active, clock, "ok")
-        detail = await client.get(f"/api/checks/{fast}", headers=owner_headers(owner_login))
-        assert detail.json()["status"] == "pending"
-        for _ in range(3):
-            clock.advance(60)
-            await submit(client, worker_token, active, clock, "ok")
-        incident = await wait_for_incident(client, owner_login, fast)
-        assert incident.first_problem.status == "stale"
-        assert incident.opened_at == resumed + timedelta(seconds=360)
-        await submit(client, worker_token, refreshed, clock, "ok")
-        await assert_no_open_alerts(slow, active, refreshed)
+@pytest.mark.parametrize("gap", ["reboot", "suspend", "worker"])
+async def test_fast_probe_stales_on_its_own_deadline_after_gap(
+    resumed_probes: httpx.AsyncClient,
+    alert_clock: ManualClock,
+    owner_login: str,
+    worker_token: str,
+    gap: str,
+) -> None:
+    client, clock = resumed_probes, alert_clock
+    resumed = clock()
+    if gap == "worker":
+        await assert_no_open_alerts(FAST_PROBE, SLOW_PROBE)
+        await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    clock.advance(179)
+    if gap == "worker":
+        await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    await wait_for_alert_poll(clock)
 
-        # Keep the worker healthy until just before the hourly check's own deadline.
-        deadline = resumed + timedelta(hours=3)
-        while (deadline - clock()).total_seconds() > 179:
-            clock.advance(179)
-            await submit(client, worker_token, active, clock, "ok")
-        clock.now = deadline - timedelta(seconds=1)
-        await submit(client, worker_token, active, clock, "ok")
-        await wait_for_alert_poll(clock)
-        board = await read_board(client, owner_login)
-        assert {item["check_id"] for item in board.json()["incidents"]} == {fast}
-        await assert_no_open_alerts(slow, active)
-        clock.advance(1)
-        await submit(client, worker_token, active, clock, "ok")
-        detail = await client.get(f"/api/checks/{slow}", headers=owner_headers(owner_login))
-        assert detail.json()["status"] == "pending"
+    if gap == "worker":
+        assert await incident_ids(client, owner_login) == {"pocket-worker"}
+        await assert_no_open_alerts(FAST_PROBE, SLOW_PROBE)
+    else:
+        # The first result at the deadline must not reset a known reboot/suspend grace.
+        assert (await read_board(client, owner_login)).json()["incidents"] == []
+        for check in (FAST_PROBE, SLOW_PROBE):
+            detail = await client.get(f"/api/checks/{check}", headers=owner_headers(owner_login))
+            assert detail.json()["status"] == "ok"
+        await assert_no_open_alerts(FAST_PROBE, SLOW_PROBE, "pocket-worker")
+    clock.advance(1)
+    await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    detail = await client.get(f"/api/checks/{FAST_PROBE}", headers=owner_headers(owner_login))
+    assert detail.json()["status"] == "pending"
+    for _ in range(3):
+        clock.advance(60)
+        await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    incident = await wait_for_incident(client, owner_login, FAST_PROBE)
+    assert incident.first_problem.status == "stale"
+    assert incident.opened_at == resumed + timedelta(seconds=360)
+    await assert_no_open_alerts(SLOW_PROBE, ACTIVE_PROBE, REFRESHED_PROBE)
+
+
+@pytest.mark.parametrize("gap", ["reboot", "suspend", "worker"])
+async def test_hourly_probe_has_its_own_grace_after_gap(
+    resumed_probes: httpx.AsyncClient,
+    alert_clock: ManualClock,
+    owner_login: str,
+    worker_token: str,
+    gap: str,
+) -> None:
+    client, clock = resumed_probes, alert_clock
+    deadline = clock() + timedelta(hours=3)
+    if gap == "worker":
+        await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    clock.advance(179)
+    if gap == "worker":
+        await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    await wait_for_alert_poll(clock)
+    clock.advance(1)
+    await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    for _ in range(3):
+        clock.advance(60)
+        await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    await submit(client, worker_token, REFRESHED_PROBE, clock, "ok")
+    await assert_no_open_alerts(SLOW_PROBE, ACTIVE_PROBE, REFRESHED_PROBE)
+
+    # Keep the worker healthy until just before the hourly check's own deadline.
+    while (deadline - clock()).total_seconds() > 179:
         clock.advance(179)
-        await submit(client, worker_token, active, clock, "ok")
-        clock.advance(1)
-        await submit(client, worker_token, active, clock, "ok")
-        stale = await wait_for_incident(client, owner_login, slow)
-        assert stale.first_problem.status == "stale"
-        assert stale.opened_at == deadline + timedelta(seconds=180)
-        await assert_no_open_alerts(active, refreshed)
+        await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    clock.now = deadline - timedelta(seconds=1)
+    await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    await wait_for_alert_poll(clock)
+    assert await incident_ids(client, owner_login) - {FAST_PROBE} == set()
+    await assert_no_open_alerts(SLOW_PROBE, ACTIVE_PROBE)
+    clock.advance(1)
+    await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    detail = await client.get(f"/api/checks/{SLOW_PROBE}", headers=owner_headers(owner_login))
+    assert detail.json()["status"] == "pending"
+    clock.advance(179)
+    await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    clock.advance(1)
+    await submit(client, worker_token, ACTIVE_PROBE, clock, "ok")
+    stale = await wait_for_incident(client, owner_login, SLOW_PROBE)
+    assert stale.first_problem.status == "stale"
+    assert stale.opened_at == deadline + timedelta(seconds=180)
+    await assert_no_open_alerts(ACTIVE_PROBE, REFRESHED_PROBE)
 
 
 async def test_probe_stales_after_three_intervals_of_normal_worker_progress(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -431,7 +522,7 @@ async def wait_for_incident(
 
 
 async def test_server_restart_resets_stale_and_reports_downtime_in_summary(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -457,68 +548,150 @@ async def test_server_restart_resets_stale_and_reports_downtime_in_summary(
         assert "Pocket was not running from 2026-01-02 07:00 -03 to 2026-01-02 07:10 -03" in email
 
 
-async def test_quiet_hours_and_daily_summary_content(
-    isolated_schedule: None,
+URGENT = "urgent-service"
+BRIEF = "brief-problem"
+OVERNIGHT = "overnight-problem"
+CERTIFICATE = "certificate"
+DEFERRED = "deferred-recovery"
+
+
+@pytest.fixture
+def quiet_clock() -> ManualClock:
+    return ManualClock("2026-01-03T00:50:00Z")
+
+
+@pytest.fixture
+async def quiet_client(
+    isolated_db: None,
     checks_file: Path,
+    fake_providers: FakeProviders,
+    quiet_clock: ManualClock,
+) -> AsyncIterator[httpx.AsyncClient]:
+    write_catalog(
+        checks_file,
+        long_check(URGENT),
+        long_check(BRIEF, "low", duration=None),
+        long_check(OVERNIGHT, "medium", duration=None),
+        long_check(CERTIFICATE),
+        long_check(DEFERRED, "medium"),
+    )
+    async with running_http_server(clock=quiet_clock) as client:
+        yield client
+
+
+@pytest.fixture
+async def quiet_failures(
+    quiet_client: httpx.AsyncClient,
+    quiet_clock: ManualClock,
+    fake_providers: FakeProviders,
+    worker_token: str,
+) -> None:
+    clock = quiet_clock
+    await submit(quiet_client, worker_token, DEFERRED, clock, "fail")
+    clock.advance(1)
+    await submit(quiet_client, worker_token, DEFERRED, clock, "fail")
+    clock.advance(120)
+    await wait_for_messages(fake_providers, "Deferred Recovery (Failed)", 2)
+    clock.now = datetime.fromisoformat("2026-01-03T01:00:00Z")  # 22:00 in Sao Paulo.
+    for check in (URGENT, BRIEF, OVERNIGHT):
+        await submit(quiet_client, worker_token, check, clock, "fail")
+    clock.advance(1)
+    await submit(quiet_client, worker_token, URGENT, clock, "fail")
+
+
+async def recover_quiet_failures(
+    client: httpx.AsyncClient, clock: ManualClock, providers: FakeProviders, token: str
+) -> None:
+    clock.advance(120)
+    await wait_for_messages(providers, "Urgent Service (Failed)", 2)
+    for delay in (0, 300):
+        clock.advance(delay)
+        for check in (URGENT, DEFERRED):
+            await submit(client, token, check, clock, "ok")
+    clock.advance(120)
+    await wait_for_messages(providers, "Urgent Service (OK", 2)
+
+
+async def test_quiet_hours_page_for_high_severity_and_defer_medium_recovery(
+    quiet_client: httpx.AsyncClient,
+    quiet_clock: ManualClock,
+    quiet_failures: None,
     fake_providers: FakeProviders,
     owner_login: str,
     worker_token: str,
 ) -> None:
-    high, low, medium, warn = "urgent-service", "brief-problem", "overnight-problem", "certificate"
-    deferred_recovery = "deferred-recovery"
+    client, clock = quiet_client, quiet_clock
+    assert await incident_ids(client, owner_login) == {URGENT, DEFERRED}
+    await recover_quiet_failures(client, clock, fake_providers, worker_token)
+    clock.now = datetime.fromisoformat("2026-01-03T01:10:00Z")
+    await submit(client, worker_token, OVERNIGHT, clock, "fail")
+    clock.now = datetime.fromisoformat("2026-01-03T01:30:00Z")
+    await submit(client, worker_token, BRIEF, clock, "fail")
+    clock.now = datetime.fromisoformat("2026-01-03T09:59:59Z")
+    await wait_for_alert_poll(clock)
+    assert not messages(fake_providers, "Overnight Problem")
+    assert not messages(fake_providers, "Deferred Recovery (OK")
+    clock.advance(1)  # 07:00.
+    morning = await wait_for_messages(fake_providers, "Overnight Problem", 2)
+    assert all("Opened (1)" in item.message for item in morning)
+    assert all("Deferred Recovery (OK" in item.message for item in morning)
+    assert not messages(fake_providers, "Brief Problem")
+
+
+async def test_failures_during_quiet_hours_debounce_by_severity(
+    quiet_client: httpx.AsyncClient,
+    quiet_clock: ManualClock,
+    quiet_failures: None,
+    fake_providers: FakeProviders,
+    owner_login: str,
+    worker_token: str,
+) -> None:
+    client, clock = quiet_client, quiet_clock
+    await recover_quiet_failures(client, clock, fake_providers, worker_token)
+    clock.now = datetime.fromisoformat("2026-01-03T01:09:59Z")
+    await submit(client, worker_token, OVERNIGHT, clock, "fail")
+    assert await incident_ids(client, owner_login) == set()
+    clock.advance(1)
+    await submit(client, worker_token, OVERNIGHT, clock, "fail")
+    clock.now = datetime.fromisoformat("2026-01-03T01:29:59Z")
+    await submit(client, worker_token, BRIEF, clock, "fail")
+    assert await incident_ids(client, owner_login) == {OVERNIGHT}
+    clock.advance(1)
+    await submit(client, worker_token, BRIEF, clock, "fail")
+    assert await incident_ids(client, owner_login) == {BRIEF, OVERNIGHT}
+
+
+async def test_daily_summary_covers_incidents_and_warnings_and_is_not_repeated_after_restart(
+    isolated_db: None,
+    checks_file: Path,
+    fake_providers: FakeProviders,
+    worker_token: str,
+    quiet_clock: ManualClock,
+) -> None:
+    clock = quiet_clock
     write_catalog(
         checks_file,
-        long_check(high),
-        long_check(low, "low", duration=None),
-        long_check(medium, "medium", duration=None),
-        long_check(warn),
-        long_check(deferred_recovery, "medium"),
+        long_check(URGENT),
+        long_check(BRIEF, "low", duration=None),
+        long_check(OVERNIGHT, "medium", duration=None),
+        long_check(CERTIFICATE),
     )
-    clock = ManualClock("2026-01-03T00:50:00Z")
     async with running_http_server(clock=clock) as client:
-        await submit(client, worker_token, deferred_recovery, clock, "fail")
-        clock.advance(1)
-        await submit(client, worker_token, deferred_recovery, clock, "fail")
-        clock.advance(120)
-        await wait_for_messages(fake_providers, "Deferred Recovery (Failed)", 2)
-        clock.now = datetime.fromisoformat("2026-01-03T01:00:00Z")  # 22:00 in Sao Paulo.
-        for check in (high, low, medium):
+        for check in (URGENT, BRIEF, OVERNIGHT):
             await submit(client, worker_token, check, clock, "fail")
         clock.advance(1)
-        await submit(client, worker_token, high, clock, "fail")
-        assert await incident_ids(client, owner_login) == {high, deferred_recovery}
+        await submit(client, worker_token, URGENT, clock, "fail")
         clock.advance(120)
         await wait_for_messages(fake_providers, "Urgent Service (Failed)", 2)
-        for check in (high, deferred_recovery):
-            await submit(client, worker_token, check, clock, "ok")
-        clock.advance(300)
-        for check in (high, deferred_recovery):
-            await submit(client, worker_token, check, clock, "ok")
-        clock.advance(120)
-        await wait_for_messages(fake_providers, "Urgent Service (OK", 2)
-        clock.now = datetime.fromisoformat("2026-01-03T01:09:59Z")
-        await submit(client, worker_token, medium, clock, "fail")
-        assert await incident_ids(client, owner_login) == set()
-        clock.advance(1)
-        await submit(client, worker_token, medium, clock, "fail")
-        clock.now = datetime.fromisoformat("2026-01-03T01:29:59Z")
-        await submit(client, worker_token, low, clock, "fail")
-        assert await incident_ids(client, owner_login) == {medium}
-        clock.advance(1)
-        await submit(client, worker_token, low, clock, "fail")
-        assert await incident_ids(client, owner_login) == {low, medium}
-        clock.now = datetime.fromisoformat("2026-01-03T09:59:59Z")
-        await asyncio.sleep(0.12)
-        assert not messages(fake_providers, "Overnight Problem")
-        assert not messages(fake_providers, "Deferred Recovery (OK")
-        clock.advance(1)  # 07:00.
-        morning = await wait_for_messages(fake_providers, "Overnight Problem", 2)
-        assert all("Opened (1)" in item.message for item in morning)
-        assert all("Deferred Recovery (OK" in item.message for item in morning)
-        assert not messages(fake_providers, "Brief Problem")
-        clock.advance(3599)
-        await submit(client, worker_token, warn, clock, "warn")
-        await asyncio.sleep(0.12)
+        for delay in (0, 300):
+            clock.advance(delay)
+            await submit(client, worker_token, URGENT, clock, "ok")
+        clock.now = datetime.fromisoformat("2026-01-03T01:20:00Z")
+        for check in (BRIEF, OVERNIGHT):
+            await submit(client, worker_token, check, clock, "fail")
+        clock.now = datetime.fromisoformat("2026-01-03T10:59:59Z")
+        await submit(client, worker_token, CERTIFICATE, clock, "warn")
+        await wait_for_alert_poll(clock)
         assert not messages(fake_providers, "Pocket daily status")
         clock.advance(1)  # 08:00.
         sent = await wait_for_messages(fake_providers, "Pocket daily status: Failed", 2)
@@ -535,12 +708,12 @@ async def test_quiet_hours_and_daily_summary_content(
         assert "/checks/certificate" in email
     async with running_http_server(clock=clock):
         clock.advance(3600)
-        await asyncio.sleep(0.12)
+        await wait_for_alert_poll(clock)
     assert len(messages(fake_providers, "Pocket daily status")) == 2
 
 
 async def test_upstream_error_retries_with_backoff_after_restart(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -609,7 +782,7 @@ async def wait_for_email_error(client: httpx.AsyncClient, login: str, code: int)
 
 @pytest.mark.parametrize("count", [10, 21])
 async def test_one_group_survives_restart_and_caps_telegram_length(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -667,7 +840,7 @@ async def test_one_group_survives_restart_and_caps_telegram_length(
 
 
 async def test_one_minute_blip_replay_is_never_notified(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -686,7 +859,7 @@ async def test_one_minute_blip_replay_is_never_notified(
 
 
 async def test_flapping_suppresses_opens_and_recoveries_until_stable(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -744,7 +917,7 @@ async def test_flapping_suppresses_opens_and_recoveries_until_stable(
 
 
 async def test_test_alert_requires_owner_and_intent_and_reports_each_channel(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,

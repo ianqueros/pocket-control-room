@@ -5,7 +5,8 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from secrets import token_urlsafe
+from secrets import token_hex, token_urlsafe
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -14,17 +15,18 @@ from alembic.config import Config
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import JsonValue
-from sqlalchemy import text, update
+from sqlalchemy import insert
 from starlette.types import ASGIApp
 from testcontainers.community.postgres import PostgresContainer
 
 from alembic import command
-from api.api import create_app
-from shared.core.alerts import Channel, Clock
-from shared.core.checks import now_utc
-from shared.core.config import Settings
-from shared.core.database.models import Installation
-from shared.core.database.session import create_engine
+from pocket.api.main import create_app
+from pocket.config import Settings
+from pocket.domain.alerts import Channel, Clock
+from pocket.domain.checks import now_utc
+from pocket.store.checks import suspended_seconds
+from pocket.store.models import AuthAccount, Base, Installation
+from pocket.store.session import create_engine
 
 
 @pytest.fixture(scope="session")
@@ -54,8 +56,16 @@ def worker_token(monkeypatch: pytest.MonkeyPatch) -> str:
 
 
 @pytest.fixture
+def gateway_proof_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    path = tmp_path / "gateway-proof"
+    path.write_text(f"{token_hex(32)}\n", encoding="ascii")
+    monkeypatch.setenv("POCKET_GATEWAY_PROOF_FILE", str(path))
+    return path
+
+
+@pytest.fixture
 def checks_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    path = tmp_path / "checks.yaml"
+    path = tmp_path / "checks.json"
     path.write_text("[]", encoding="utf-8")
     monkeypatch.setenv("POCKET_CHECKS_FILE", str(path))
     return path
@@ -67,6 +77,7 @@ def database_env(
     monkeypatch: pytest.MonkeyPatch,
     owner_login: str,
     worker_token: str,
+    gateway_proof_file: Path,
 ) -> None:
     monkeypatch.setenv("POCKET_DB_HOST", postgres.get_container_host_ip())
     monkeypatch.setenv("POCKET_DB_PORT", str(postgres.get_exposed_port(postgres.port)))
@@ -81,28 +92,16 @@ def migrated_db(database_env: None) -> None:
 
 
 @pytest.fixture
-async def isolated_schedule(migrated_db: None) -> None:
+async def isolated_db(migrated_db: None) -> None:
     engine = create_engine(Settings())
     try:
         async with engine.begin() as connection:
-            await connection.execute(
-                text(
-                    "TRUNCATE pocket_alert_changes, pocket_delivery_failures, "
-                    "pocket_deliveries, pocket_incidents, "
-                    "pocket_check_results, pocket_checks, pocket_downtimes"
-                )
-            )
-            await connection.execute(
-                update(Installation).values(
-                    summary_day=None,
-                    server_seen_at=None,
-                    server_started_at=None,
-                    worker_received_at=None,
-                    stale_grace_at=None,
-                    alert_window_at=None,
-                    next_reminder_at=None,
-                )
-            )
+            format_table = connection.dialect.identifier_preparer.format_table
+            tables = ", ".join(format_table(table) for table in Base.metadata.tables.values())
+            await connection.exec_driver_sql(f"TRUNCATE {tables} RESTART IDENTITY")
+            # Recreate the singleton rows normally seeded by Alembic.
+            await connection.execute(insert(Installation).values(id=True))
+            await connection.execute(insert(AuthAccount).values(id=True, user_handle=uuid4()))
     finally:
         await engine.dispose()
 
@@ -131,9 +130,20 @@ async def running_asgi(app: ASGIApp) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @asynccontextmanager
-async def running_http_server(*, clock: Clock = now_utc) -> AsyncIterator[httpx.AsyncClient]:
-    async with running_asgi(create_app(clock=clock, poll_seconds=0.02)) as client:
-        client.headers["X-Pocket-Zone"] = "private"
+async def running_http_server(
+    *,
+    clock: Clock = now_utc,
+    poll_seconds: float = 0.02,
+    suspension_time: Callable[[], float] = suspended_seconds,
+) -> AsyncIterator[httpx.AsyncClient]:
+    app = create_app(clock=clock, poll_seconds=poll_seconds, suspension_time=suspension_time)
+    async with running_asgi(app) as client:
+        client.headers.update(
+            {
+                "X-Pocket-Zone": "private",
+                "X-Pocket-Gateway-Proof": Settings().read_gateway_proof().decode("ascii"),
+            }
+        )
         yield client
 
 
@@ -205,7 +215,7 @@ async def fake_providers(
 
 @pytest.fixture
 def http_server(
-    migrated_db: None, checks_file: Path, fake_providers: FakeProviders
+    isolated_db: None, checks_file: Path, fake_providers: FakeProviders
 ) -> Callable[[], AbstractAsyncContextManager[httpx.AsyncClient]]:
     return running_http_server
 

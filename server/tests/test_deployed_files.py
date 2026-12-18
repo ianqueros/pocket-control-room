@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI, Request, Response
 from pydantic import JsonValue
 
-from shared.core.checks import Evidence
+from pocket.domain.checks import Evidence
 from tests.conftest import FakeProviders, running_asgi, running_http_server
 from tests.test_alerts import ManualClock, submit, wait_for_alert_poll
 from tests.test_checks import check_definition, worker_headers, write_catalog
@@ -30,7 +30,7 @@ VPS = "vps-deployed-files"
 MAIN = "~owner/.config/example.conf"
 SECOND = "/etc/example.conf"
 EXTRA = "/etc/deprecated.conf"
-SOURCE = "pocket:scripts/pocket-deployed-files"
+SOURCE = "pocket:scripts/host/pocket-deployed-files"
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ async def wait_for_drift(
 
 
 async def test_report_comparison_and_manifest_outage_recovery(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -188,7 +188,7 @@ async def test_report_comparison_and_manifest_outage_recovery(
 
 
 async def test_vps_drift_uses_the_collector_without_affecting_other_rules(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,

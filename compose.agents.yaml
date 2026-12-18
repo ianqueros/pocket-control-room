@@ -1,9 +1,9 @@
 # Workstation only. Never mount the state directory: it also holds editor sockets.
 services:
   app:
-    user: "${POCKET_CONFIG_UID:?use scripts/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/deploy.sh}"
+    user: "${POCKET_CONFIG_UID:?use scripts/host/deploy.sh}:${POCKET_CONFIG_GID:?use scripts/host/deploy.sh}"
     labels:
-      pocket.agents-socket: ${POCKET_AGENTS_SOCKET_ID:?use scripts/deploy.sh}
+      pocket.agents-socket: ${POCKET_AGENTS_SOCKET_ID:?use scripts/host/deploy.sh}
     volumes:
       - type: bind
         source: ${HOME}/.local/state/pocket-agents/agents.sock

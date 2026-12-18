@@ -2,7 +2,8 @@ import asyncio
 import json
 import os
 import socket
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AbstractAsyncContextManager, contextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -12,10 +13,14 @@ from typing import Any
 
 import httpx
 import pytest
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.requests import Request
+from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
-from api.api import create_app
-from shared.core.checks import Evidence, ProbeStatus
+from pocket.api.main import create_app
+from pocket.config import Settings
+from pocket.domain.checks import Evidence, ProbeStatus
 from tests.conftest import FakeProviders, running_asgi, running_http_server
 from tests.test_alerts import (
     ManualClock,
@@ -34,23 +39,41 @@ from tests.test_checks import (
 )
 from tests.test_checks import submission as worker_submission
 
-REPORT_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "pocket-report"
+REPORT_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "host" / "pocket-report"
 
 
-def running_report_gateway(clock: ManualClock) -> AbstractAsyncContextManager[httpx.AsyncClient]:
+def running_report_gateway(
+    clock: ManualClock, delivered: list[datetime] | None = None
+) -> AbstractAsyncContextManager[httpx.AsyncClient]:
     app = create_app(clock=clock, poll_seconds=0.02)
+    proof_header = b"x-pocket-gateway-proof"
+    proof = Settings().read_gateway_proof()
 
     async def private_gateway(scope: Scope, receive: Receive, send: Send) -> None:
-        # The gateway sets the zone; the report script only sends its bearer token.
+        # The report script only sends its bearer token; emulate the gateway headers.
         if scope["type"] == "http":
             headers = [
-                (name, value) for name, value in scope["headers"] if name != b"x-pocket-zone"
+                (name, value)
+                for name, value in scope["headers"]
+                if name not in {b"x-pocket-zone", proof_header}
             ]
-            headers.append((b"x-pocket-zone", b"private"))
+            headers.extend(((b"x-pocket-zone", b"private"), (proof_header, proof)))
             scope = {**scope, "headers": headers}
         await app(scope, receive, send)
 
-    return running_asgi(private_gateway)
+    if delivered is None:
+        return running_asgi(private_gateway)
+
+    async def record_report(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        if request.method != "POST":
+            return await call_next(request)
+        body = await request.json()
+        response = await call_next(request)
+        if response.status_code == 204:
+            delivered.append(datetime.fromisoformat(body["ended_at"]))
+        return response
+
+    return running_asgi(BaseHTTPMiddleware(private_gateway, dispatch=record_report))
 
 
 async def run_spool_script(
@@ -102,63 +125,95 @@ async def ignore_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         await writer.wait_closed()
 
 
-async def test_real_spool_preserves_job_exit_and_replays_oldest_first(
-    isolated_schedule: None,
-    checks_file: Path,
-    fake_providers: FakeProviders,
-    owner_login: str,
-    report_tokens: dict[str, str],
-    tmp_path: Path,
-) -> None:
-    clock = ManualClock("2026-01-02T13:00:00Z")
-    write_catalog(checks_file, report_definition())
-    token = report_tokens["homelab"]
+@pytest.fixture
+def report_token_file(tmp_path: Path, report_tokens: dict[str, str]) -> Path:
     token_file = tmp_path / "token"
-    token_file.write_text(token + "\n")
-    spool = tmp_path / "spool"
-    spool.mkdir(mode=0o700)
-    newest, oldest, expired = (
-        spool_body(clock() - timedelta(seconds=offset)) for offset in (0, 10, 20)
-    )
+    token_file.touch(mode=0o600)
+    token_file.write_text(report_tokens["homelab"] + "\n")
+    return token_file
+
+
+@pytest.fixture
+def spool(tmp_path: Path) -> Path:
+    path = tmp_path / "spool"
+    path.mkdir(mode=0o700)
+    return path
+
+
+@contextmanager
+def unreachable_url() -> Iterator[str]:
+    with socket.socket() as listener:
+        # Reserve a port without listening so no other service can answer the reporter.
+        listener.bind(("127.0.0.1", 0))
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+
+async def test_real_spool_queues_private_payload_and_preserves_job_exit_when_http_stalls(
+    report_token_file: Path,
+    report_tokens: dict[str, str],
+    spool: Path,
+) -> None:
+    body = spool_body(ManualClock("2026-01-02T13:00:00Z")())
     stalled = await asyncio.start_server(ignore_http, "127.0.0.1", 0)
     async with stalled:
         url = f"http://127.0.0.1:{stalled.sockets[0].getsockname()[1]}"
         start = monotonic()
-        assert await run_spool_script(url, token_file, spool, *spool_args(newest)) == (
+        assert await run_spool_script(url, report_token_file, spool, *spool_args(body)) == (
             17,
             b"pocket-report: queued homelab-backup\n",
         )
         assert monotonic() - start < 3
-        for body in (oldest, expired):
-            code, stderr = await run_spool_script(url, token_file, spool, *spool_args(body))
-            assert code == 17 and stderr == b"pocket-report: queued homelab-backup\n"
+    (queued,) = spool.glob("*.json")
+    data = queued.read_text()
+    assert queued.stat().st_mode & 0o777 == 0o600
+    assert json.loads(data) == body
+    assert report_tokens["homelab"] not in data
+
+
+async def test_real_spool_drops_expired_and_retries_rejected_reports_oldest_first(
+    isolated_db: None,
+    checks_file: Path,
+    fake_providers: FakeProviders,
+    owner_login: str,
+    report_tokens: dict[str, str],
+    report_token_file: Path,
+    spool: Path,
+) -> None:
+    clock = ManualClock("2026-01-02T13:00:00Z")
+    write_catalog(checks_file, report_definition())
+    newest, oldest, expired = (
+        spool_body(clock() - timedelta(seconds=offset)) for offset in (0, 10, 20)
+    )
+    with unreachable_url() as url:
+        for body in (newest, oldest, expired):
+            assert await run_spool_script(url, report_token_file, spool, *spool_args(body)) == (
+                17,
+                b"pocket-report: queued homelab-backup\n",
+            )
     expired_file, oldest_file, newest_file = sorted(spool.glob("*.json"))
-    for file, body in ((expired_file, expired), (oldest_file, oldest), (newest_file, newest)):
-        data = file.read_text()
-        assert file.stat().st_mode & 0o777 == 0o600
-        assert json.loads(data) == body
-        assert token not in data
     cutoff = time() - timedelta(days=7).total_seconds()
     os.utime(expired_file, (cutoff - 60, cutoff - 60))
     os.utime(oldest_file, (cutoff + 60, cutoff + 60))
 
-    async with running_report_gateway(clock) as client:
+    delivered: list[datetime] = []
+    async with running_report_gateway(clock, delivered) as client:
         url = str(client.base_url)
-        token_file.write_text(report_tokens["workstation"] + "\n")
-        code, stderr = await run_spool_script(url, token_file, spool, "--flush")
+        report_token_file.write_text(report_tokens["workstation"] + "\n")
+        code, stderr = await run_spool_script(url, report_token_file, spool, "--flush")
         assert code != 0
         assert b"dropped expired report " in stderr
         assert b"flush deferred at homelab-backup" in stderr
         assert sorted(spool.glob("*.json")) == [oldest_file, newest_file]
         assert (await report_detail(client, owner_login))["history"] == []
 
-        token_file.write_text(token + "\n")
-        assert await run_spool_script(url, token_file, spool, "--flush") == (0, b"")
+        report_token_file.write_text(report_tokens["homelab"] + "\n")
+        assert await run_spool_script(url, report_token_file, spool, "--flush") == (0, b"")
         assert not list(spool.glob("*.json"))
+        oldest_at = datetime.fromisoformat(str(oldest["ended_at"]))
+        newest_at = datetime.fromisoformat(str(newest["ended_at"]))
+        assert delivered == [oldest_at, newest_at]
         history = (await report_detail(client, owner_login))["history"]
-        assert [datetime.fromisoformat(run["ran_at"]) for run in history] == [
-            datetime.fromisoformat(str(body["ended_at"])) for body in (newest, oldest)
-        ]
+        assert [datetime.fromisoformat(run["ran_at"]) for run in history] == [newest_at, oldest_at]
 
 
 @pytest.fixture
@@ -249,87 +304,144 @@ async def wait_for_incident(
     return incident
 
 
-async def test_report_auth_scope_worker_isolation_and_redelivery(
-    isolated_schedule: None,
+@pytest.fixture
+def report_clock() -> ManualClock:
+    return ManualClock("2026-01-02T13:00:00Z")
+
+
+@pytest.fixture
+async def report_client(
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
-    owner_login: str,
-    worker_token: str,
     report_tokens: dict[str, str],
-) -> None:
-    clock = ManualClock("2026-01-02T13:00:00Z")
-    check = "homelab-backup"
+    report_clock: ManualClock,
+) -> AsyncIterator[httpx.AsyncClient]:
     write_catalog(
         checks_file,
         report_definition(),
         report_definition("workstation-backup", host="workstation"),
         check_definition("web"),
     )
-    body = report_body(clock())
+    async with running_http_server(clock=report_clock) as client:
+        yield client
+
+
+async def test_report_ingest_rejects_missing_and_invalid_bearers(
+    report_client: httpx.AsyncClient,
+    report_clock: ManualClock,
+    owner_login: str,
+    worker_token: str,
+    report_tokens: dict[str, str],
+) -> None:
     homelab = report_tokens["homelab"]
-    async with running_http_server(clock=clock) as client:
-        owner = owner_headers(owner_login)
-        route = f"/api/reports/{check}"
-        for headers in (
-            owner,
-            worker_headers(worker_token),
-            worker_headers("0" * 64),
-            worker_headers(homelab.upper()),
-            [("Authorization", f"Bearer {homelab}")] * 2,
-        ):
-            response = await client.post(route, headers=headers, json=body)
-            assert response.status_code == 401
-            assert response.headers["www-authenticate"] == "Bearer"
-            assert response.headers["cache-control"] == "no-store"
-        assert (await report_post(client, report_tokens["workstation"], body)).status_code == 403
-        assert (await report_post(client, homelab, body, "workstation-backup")).status_code == 403
-        assert (await report_post(client, homelab, body, "web")).status_code == 404
-        assert (await report_post(client, homelab, body, "unknown")).status_code == 404
-        for path in ("/api/checks", f"/api/checks/{check}", "/api/alerts"):
-            assert (await client.get(path, headers=worker_headers(homelab))).status_code == 403
-        worker = worker_headers(worker_token)
-        assert (await client.get(WORKER_CHECKS, headers=worker_headers(homelab))).status_code == 401
-        catalog = (await client.get(WORKER_CHECKS, headers=worker)).json()
-        assert [item["id"] for item in catalog] == ["web"]
-        attempt = await client.post(
-            f"{WORKER_CHECKS}/{check}/results",
-            headers=worker,
-            json=worker_submission(clock(), "fail"),
+    for headers in (
+        owner_headers(owner_login),
+        worker_headers(worker_token),
+        worker_headers("0" * 64),
+        worker_headers(homelab.upper()),
+        [("Authorization", f"Bearer {homelab}")] * 2,
+    ):
+        response = await report_client.post(
+            "/api/reports/homelab-backup", headers=headers, json=report_body(report_clock())
         )
-        assert attempt.status_code == 404
-        assert (await report_detail(client, owner_login))["history"] == []
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
+        assert response.headers["cache-control"] == "no-store"
 
-        retries = await asyncio.gather(*(report_post(client, homelab, body) for _ in range(3)))
-        assert all(response.status_code == 204 for response in retries)
-        (run,) = (await report_detail(client, owner_login))["history"]
-        assert run["status"] == run["probe_status"] == "ok"
-        assert run["evidence"] == body["evidence"]
-        assert run["summary"] == body["summary"]
-        assert run["duration_ms"] == 2007
-        assert datetime.fromisoformat(run["started_at"]) == clock() - timedelta(milliseconds=2007)
-        assert datetime.fromisoformat(run["ran_at"]) == clock()
-        item = await overview_item(client, owner_login)
-        assert item["type"] == "report"
-        assert datetime.fromisoformat(item["last_success_at"]) == clock()
-        assert item["last_error"] is None
 
-        clock.advance(10)
-        failure = report_body(clock(), "fail", summary="Repository lock unavailable")
-        assert (await report_post(client, homelab, failure)).status_code == 204
-        assert (await report_post(client, homelab, body)).status_code == 204
-        assert (await report_post(client, homelab, failure)).status_code == 204
-        detail = await report_detail(client, owner_login)
-        assert detail["status"] == "fail"
-        assert [entry["status"] for entry in detail["history"]] == ["fail", "ok"]
-        (incident,) = detail["incidents"]
-        assert datetime.fromisoformat(incident["opened_at"]) == clock()
-        assert incident["first_problem"]["summary"] == "Repository lock unavailable"
-        assert (await overview_item(client, owner_login))["last_error"] == failure["summary"]
-        assert (await report_detail(client, owner_login, "pocket-worker"))["history"] == []
+async def test_report_tokens_are_scoped_to_their_own_hosts_report_checks(
+    report_client: httpx.AsyncClient, report_clock: ManualClock, report_tokens: dict[str, str]
+) -> None:
+    body = report_body(report_clock())
+    homelab = report_tokens["homelab"]
+    workstation = report_tokens["workstation"]
+    assert (await report_post(report_client, workstation, body)).status_code == 403
+    assert (
+        await report_post(report_client, homelab, body, "workstation-backup")
+    ).status_code == 403
+    assert (await report_post(report_client, homelab, body, "web")).status_code == 404
+    assert (await report_post(report_client, homelab, body, "unknown")).status_code == 404
+
+
+async def test_report_tokens_cannot_read_owner_or_worker_endpoints(
+    report_client: httpx.AsyncClient, report_tokens: dict[str, str]
+) -> None:
+    reporter = worker_headers(report_tokens["homelab"])
+    for path in ("/api/checks", "/api/checks/homelab-backup", "/api/alerts"):
+        assert (await report_client.get(path, headers=reporter)).status_code == 403
+    assert (await report_client.get(WORKER_CHECKS, headers=reporter)).status_code == 401
+
+
+async def test_worker_cannot_schedule_or_update_report_checks(
+    report_client: httpx.AsyncClient,
+    report_clock: ManualClock,
+    owner_login: str,
+    worker_token: str,
+) -> None:
+    worker = worker_headers(worker_token)
+    catalog = (await report_client.get(WORKER_CHECKS, headers=worker)).json()
+    assert [item["id"] for item in catalog] == ["web"]
+    attempt = await report_client.post(
+        f"{WORKER_CHECKS}/homelab-backup/results",
+        headers=worker,
+        json=worker_submission(report_clock(), "fail"),
+    )
+    assert attempt.status_code == 404
+    assert (await report_detail(report_client, owner_login))["history"] == []
+
+
+async def test_concurrent_report_redelivery_records_only_one_run(
+    report_client: httpx.AsyncClient,
+    report_clock: ManualClock,
+    owner_login: str,
+    report_tokens: dict[str, str],
+) -> None:
+    body = report_body(report_clock())
+    homelab = report_tokens["homelab"]
+    retries = await asyncio.gather(*(report_post(report_client, homelab, body) for _ in range(3)))
+    assert all(response.status_code == 204 for response in retries)
+    (run,) = (await report_detail(report_client, owner_login))["history"]
+    assert run["status"] == run["probe_status"] == "ok"
+    assert run["evidence"] == body["evidence"]
+    assert run["summary"] == body["summary"]
+    assert run["duration_ms"] == 2007
+    assert datetime.fromisoformat(run["started_at"]) == report_clock() - timedelta(
+        milliseconds=2007
+    )
+    assert datetime.fromisoformat(run["ran_at"]) == report_clock()
+    item = await overview_item(report_client, owner_login)
+    assert item["type"] == "report"
+    assert datetime.fromisoformat(item["last_success_at"]) == report_clock()
+    assert item["last_error"] is None
+
+
+async def test_report_redelivery_does_not_hide_a_later_failure_or_update_worker_health(
+    report_client: httpx.AsyncClient,
+    report_clock: ManualClock,
+    owner_login: str,
+    report_tokens: dict[str, str],
+) -> None:
+    homelab = report_tokens["homelab"]
+    success = report_body(report_clock())
+    assert (await report_post(report_client, homelab, success)).status_code == 204
+    report_clock.advance(10)
+    failure = report_body(report_clock(), "fail", summary="Repository lock unavailable")
+    assert (await report_post(report_client, homelab, failure)).status_code == 204
+    assert (await report_post(report_client, homelab, success)).status_code == 204
+    assert (await report_post(report_client, homelab, failure)).status_code == 204
+    detail = await report_detail(report_client, owner_login)
+    assert detail["status"] == "fail"
+    assert [entry["status"] for entry in detail["history"]] == ["fail", "ok"]
+    (incident,) = detail["incidents"]
+    assert datetime.fromisoformat(incident["opened_at"]) == report_clock()
+    assert incident["first_problem"]["summary"] == "Repository lock unavailable"
+    assert (await overview_item(report_client, owner_login))["last_error"] == failure["summary"]
+    assert (await report_detail(report_client, owner_login, "pocket-worker"))["history"] == []
 
 
 async def test_invalid_report_bodies_are_bounded_and_do_not_change_state(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -371,7 +483,7 @@ async def test_invalid_report_bodies_are_bounded_and_do_not_change_state(
 
 
 async def test_late_daily_report_groups_an_alert_then_recovers_on_next_success(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -414,7 +526,7 @@ async def test_late_daily_report_groups_an_alert_then_recovers_on_next_success(
 
 @pytest.mark.parametrize("status", ["ok", "warn"])
 async def test_on_time_replay_retracts_an_unannounced_late_incident(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -453,7 +565,7 @@ async def test_on_time_replay_retracts_an_unannounced_late_incident(
 
 
 async def test_replay_of_several_runs_does_not_open_an_incident_on_ingest(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -481,35 +593,45 @@ async def test_replay_of_several_runs_does_not_open_an_incident_on_ingest(
         ]
 
 
-async def test_restart_grace_neither_opens_nor_recovers_incidents_ahead_of_schedule(
-    isolated_schedule: None,
+async def test_old_report_cannot_recover_explicit_failure_during_restart_grace(
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
     report_tokens: dict[str, str],
 ) -> None:
     clock = ManualClock("2026-01-02T03:30:00Z")
-    write_catalog(
-        checks_file, report_definition(max_age=93600), report_definition("homelab-explicit-fail")
-    )
+    write_catalog(checks_file, report_definition())
+    token = report_tokens["homelab"]
+    old_but_newer = report_body(clock() + timedelta(seconds=1))
+    async with running_http_server(clock=clock) as client:
+        assert (await report_post(client, token, report_body(clock(), "fail"))).status_code == 204
+        (failed,) = (await report_detail(client, owner_login))["incidents"]
+    clock.advance(2 * 86400)
+    async with running_http_server(clock=clock) as client:
+        assert (await report_post(client, token, old_but_newer)).status_code == 204
+        detail = await report_detail(client, owner_login)
+        assert detail["status"] == "fail"
+        (still_open,) = detail["incidents"]
+        assert still_open["id"] == failed["id"]
+        assert still_open["closed_at"] is None
+
+
+async def test_late_incident_opens_after_restart_grace_and_requires_a_fresh_recovery(
+    isolated_db: None,
+    checks_file: Path,
+    fake_providers: FakeProviders,
+    owner_login: str,
+    report_tokens: dict[str, str],
+) -> None:
+    clock = ManualClock("2026-01-02T03:30:00Z")
+    write_catalog(checks_file, report_definition(max_age=93600))
     token = report_tokens["homelab"]
     old_but_newer = report_body(clock() + timedelta(seconds=1))
     async with running_http_server(clock=clock) as client:
         assert (await report_post(client, token, report_body(clock()))).status_code == 204
-        response = await report_post(
-            client, token, report_body(clock(), "fail"), "homelab-explicit-fail"
-        )
-        assert response.status_code == 204
-        (failed,) = (await report_detail(client, owner_login, "homelab-explicit-fail"))["incidents"]
     clock.advance(2 * 86400)
     async with running_http_server(clock=clock) as client:
-        response = await report_post(client, token, old_but_newer, "homelab-explicit-fail")
-        assert response.status_code == 204
-        persisted_fail = await report_detail(client, owner_login, "homelab-explicit-fail")
-        assert persisted_fail["status"] == "fail"
-        (still_open,) = persisted_fail["incidents"]
-        assert still_open["id"] == failed["id"]
-        assert still_open["closed_at"] is None
         clock.advance(7199)
         detail = await report_detail(client, owner_login)
         assert detail["status"] == "ok"
@@ -532,7 +654,7 @@ async def test_restart_grace_neither_opens_nor_recovers_incidents_ahead_of_sched
 
 
 async def test_persistent_reports_get_their_own_grace_after_suspend(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -583,7 +705,7 @@ async def test_persistent_reports_get_their_own_grace_after_suspend(
 
 
 async def test_delayed_report_cannot_open_late_incident_before_resume_poll(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -608,7 +730,7 @@ async def test_delayed_report_cannot_open_late_incident_before_resume_poll(
 
 
 async def test_worker_failure_and_recovery_cannot_move_report_deadline(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -645,7 +767,7 @@ async def test_worker_failure_and_recovery_cannot_move_report_deadline(
 
 
 async def test_daily_age_cap_and_timely_warning_are_distinct(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -693,7 +815,7 @@ async def test_daily_age_cap_and_timely_warning_are_distinct(
     ],
 )
 async def test_first_report_is_due_at_the_next_local_slot_plus_grace(
-    isolated_schedule: None,
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
@@ -739,31 +861,31 @@ async def run_report_script(
     return process.returncode, stderr
 
 
-async def test_real_report_script_posts_and_preserves_job_exit_with_server_unreachable(
-    isolated_schedule: None,
+async def test_real_report_script_delivers_failure_evidence_and_preserves_job_exit(
+    isolated_db: None,
     checks_file: Path,
     fake_providers: FakeProviders,
     owner_login: str,
-    report_tokens: dict[str, str],
-    tmp_path: Path,
+    report_token_file: Path,
+    report_clock: ManualClock,
 ) -> None:
-    clock = ManualClock("2026-01-02T13:00:00Z")
     write_catalog(checks_file, report_definition())
-    token_file = tmp_path / "report-token"
-    token_file.touch(mode=0o600)
-    token_file.write_text(report_tokens["homelab"] + "\n")
-    async with running_report_gateway(clock) as client:
-        code, stderr = await run_report_script(str(client.base_url), token_file, clock(), 17)
+    async with running_report_gateway(report_clock) as client:
+        code, stderr = await run_report_script(
+            str(client.base_url), report_token_file, report_clock(), 17
+        )
         assert code == 17 and stderr == b""
         (run,) = (await report_detail(client, owner_login))["history"]
         assert run["status"] == "fail"
         assert run["summary"] == 'Backup "failed"\nRetry next run'
         assert run["evidence"] == {"items": {"db": False}}
         assert run["duration_ms"] == 3000
-    with socket.socket() as listener:
-        # Reserve a port without listening so no other service can answer the reporter.
-        listener.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
-        code, stderr = await run_report_script(url, token_file, clock(), 17)
+
+
+async def test_real_report_script_preserves_job_exit_when_server_is_unreachable(
+    report_token_file: Path, report_clock: ManualClock
+) -> None:
+    with unreachable_url() as url:
+        code, stderr = await run_report_script(url, report_token_file, report_clock(), 17)
     assert code == 17
     assert stderr == b"pocket-report: could not deliver homelab-backup\n"
