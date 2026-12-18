@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useOutletContext } from "react-router-dom";
-import { getAgents, getPasswordPrompts, type Agent } from "../../core/agents-api";
-import { agentConversationPath } from "../../core/agents-routes";
 import type { Remote } from "../../core/remote";
 import { useRemote } from "../../core/use-refresh";
 import { Icon } from "../../shared/components/Icon";
 import { Button } from "../../shared/components/ui/button";
 import { cn } from "../../shared/lib/utils";
+import { getAgents, getPasswordPrompts, type Agent } from "./agents-api";
+import { agentConversationPath } from "./agents-routes";
 import { PasswordBanner } from "./PasswordBanner";
 import { orderAgents, pruneRecentAgents, readRecentAgents } from "./recents";
 

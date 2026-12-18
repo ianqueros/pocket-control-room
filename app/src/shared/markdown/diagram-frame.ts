@@ -1,12 +1,8 @@
 // Entry of diagram.html, the hidden frame that runs Mermaid. Mermaid writes inline styles while it
 // measures a diagram; the gateway allows them in this frame only, so the app keeps its strict policy.
-import {
-  connectMessage,
-  type DiagramReply,
-  type DiagramRequest,
-} from "./shared/markdown/diagram-frame-messages";
-import { renderDiagram } from "./shared/markdown/markdown-blocks";
-import { renderMermaid } from "./shared/markdown/mermaid";
+import { connectMessage, type DiagramReply, type DiagramRequest } from "./diagram-frame-messages";
+import { renderDiagram } from "./markdown-blocks";
+import { renderMermaid } from "./mermaid";
 
 // The app hands over a private MessagePort once. WebKit does not report the parent as the
 // message source, so trust comes from the same origin plus the port only the app holds.

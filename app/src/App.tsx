@@ -9,7 +9,6 @@ import {
   useLocation,
   useOutletContext,
 } from "react-router-dom";
-import { agentsRoute, conversationRoute } from "./core/agents-routes";
 import type { Remote } from "./core/remote";
 import { usePullRefresh } from "./core/use-pull-refresh";
 import { useRefresh, useRemote } from "./core/use-refresh";
@@ -19,10 +18,11 @@ import { AgentsPage } from "./modules/agents/AgentsPage";
 import { AlertChannels } from "./modules/alerts/AlertChannels";
 import { AccessPage, AuthGate } from "./modules/auth/Access";
 import { getAlerts, type Alerts } from "./modules/alerts/api";
-import { OpenIncidents } from "./modules/alerts/Incidents";
+import { agentsRoute, conversationRoute } from "./modules/agents/agents-routes";
 import { getChecks } from "./modules/checks/api";
 import { CheckPage } from "./modules/checks/CheckPage";
 import { ChecksBoard } from "./modules/checks/ChecksBoard";
+import { OpenIncidents } from "./modules/checks/Incidents";
 import { StatusHero } from "./modules/checks/StatusHero";
 import { getHealth, initialHealth, refreshHealth, type HealthState } from "./modules/status/health";
 import { SystemStatus } from "./modules/status/SystemStatus";
@@ -133,7 +133,7 @@ function AppShell() {
       <a className="skip-link" href="#main-content">
         Skip to content
       </a>
-      <AppHeader />
+      <AppHeader agentsPath={agentsRoute} />
       {pullGesture && (
         <p role="status" className="pull-refresh panel px-4 py-2 text-sm font-medium text-primary">
           {pullGesture === "release" ? "Release to refresh" : "Pull to refresh"}

@@ -1,7 +1,7 @@
 import { useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { Outlet } from "react-router-dom";
-import { agentsKey } from "../../core/agents-key";
 import { Button } from "../../shared/components/ui/button";
+import { agentsKey } from "./agents-key";
 
 export function AgentsAccess() {
   const revision = useSyncExternalStore(agentsKey.subscribe, agentsKey.snapshot);

@@ -1,4 +1,4 @@
-import type { DraftConflict } from "../../core/agents-api";
+import type { DraftConflict } from "./agents-api";
 
 export type ImageDraft = { key: number; file: File } & (
   | { phase: "uploading" | "failed" }
@@ -7,13 +7,15 @@ export type ImageDraft = { key: number; file: File } & (
 
 export type PromptOutcome = "sent" | "session_changed" | "agent_blocked" | "failed" | "cancelled";
 
+type SessionConflict = { session: string; details: DraftConflict };
+
 type Draft = {
   text: string;
   images: readonly ImageDraft[];
   sending: boolean;
   outcome: PromptOutcome | null;
   /** The pane's own unsent draft, waiting for Overwrite, Append, or Cancel. */
-  conflict: DraftConflict | null;
+  conflict: SessionConflict | null;
   revision: number;
 };
 
@@ -25,7 +27,8 @@ type Action =
   | { type: "upload-finished"; key: number; uploadId?: string }
   | { type: "send-started" }
   | { type: "send-finished"; outcome: Exclude<PromptOutcome, "cancelled"> }
-  | { type: "draft-conflict"; conflict: DraftConflict }
+  | { type: "draft-conflict"; conflict: SessionConflict }
+  | { type: "session-observed"; session: string }
   | { type: "draft-cancel" };
 
 const emptyDraft: Draft = {
@@ -65,6 +68,9 @@ function reduce(draft: Draft, action: Action): Draft {
     case "draft-conflict":
       // Nothing was sent: the Pocket draft stays as it is until a send succeeds.
       return { ...draft, sending: false, outcome: null, conflict: action.conflict };
+    case "session-observed":
+      if (!draft.conflict || draft.conflict.session === action.session) return draft;
+      return { ...draft, conflict: null, outcome: "session_changed" };
     case "draft-cancel":
       return { ...draft, conflict: null, outcome: "cancelled" };
     case "send-finished":

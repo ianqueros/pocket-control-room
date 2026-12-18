@@ -9,6 +9,8 @@ import { test } from "node:test";
 import { createGateway } from "./gateway.mjs";
 
 const owner = "owner@example.invalid";
+const gatewayProof = "de".repeat(32);
+const proofHeader = "x-pocket-gateway-proof";
 const origins = { private: "https://localhost:8443", public: "https://localhost" };
 const serveOwner = { "Tailscale-User-Login": owner };
 const publicCookie = { Cookie: "other=fixture; pocket=public" };
@@ -109,7 +111,7 @@ async function fixture(t) {
     }),
     agentsSocket,
   );
-  const config = { owner, origins, dist, server, tasks, agentsSocket };
+  const config = { owner, gatewayProof, origins, dist, server, tasks, agentsSocket };
   const privateBase = await listen(t, createGateway("private", config));
   const publicBase = await listen(t, createGateway("public", config));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -264,6 +266,38 @@ test("auth routes enforce exact zone origins and preserve raw WebAuthn and separ
   );
   assert.equal(backend.at(-1).headers["x-pocket-zone"], "private");
   assert.equal(backend.at(-1).headers["tailscale-user-login"], owner);
+});
+
+test("the gateway replaces client proofs on server requests and never gives them to another service", async (t) => {
+  const { privateBase, publicBase, backend, taskCalls } = await fixture(t);
+  const forged = { [proofHeader]: "client supplied" };
+  const health = await fetch(new URL("/api/health", publicBase), {
+    headers: { ...publicCookie, ...forged },
+  });
+  assert.equal(health.status, 200);
+  assert.deepEqual(
+    backend.map(({ path, headers }) => [path, headers[proofHeader]]),
+    [
+      [authPath, gatewayProof],
+      ["/api/health", gatewayProof],
+    ],
+  );
+  assert.equal(
+    (
+      await post(privateBase, "/api/reports/backup", {
+        Authorization: "Bearer test-report",
+        ...forged,
+      })
+    ).status,
+    204,
+  );
+  assert.equal(backend.at(-1).headers[proofHeader], gatewayProof);
+
+  const tasks = await fetch(new URL("/api/tasks", privateBase), {
+    headers: { ...serveOwner, ...forged },
+  });
+  assert.equal(tasks.status, 200);
+  assert.equal(taskCalls.at(-1).headers[proofHeader], undefined);
 });
 
 test("private Serve owner, private cookie fallback, and bearer-only reports stay separate", async (t) => {

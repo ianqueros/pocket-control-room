@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { singleFlight } from "./single-flight";
 
 export function useVisiblePoll<T>(
   load: (signal: AbortSignal) => Promise<T>,
@@ -8,36 +9,22 @@ export function useVisiblePoll<T>(
 ) {
   useEffect(() => {
     let timer: number | undefined;
-    let active: AbortController | undefined;
+    const flight = singleFlight(load, receive, fail);
 
-    async function poll() {
-      if (active || document.visibilityState !== "visible") return;
-      const request = new AbortController();
-      active = request;
-      const deadline = window.setTimeout(() => request.abort(), 8_000);
-      try {
-        const value = await load(request.signal);
-        if (active === request) receive(value);
-      } catch (error) {
-        if (active === request) fail(error);
-      } finally {
-        window.clearTimeout(deadline);
-        if (active === request) active = undefined;
-      }
+    function poll() {
+      if (document.visibilityState === "visible") void flight.run();
     }
 
     function stop() {
       window.clearInterval(timer);
       timer = undefined;
-      const request = active;
-      active = undefined;
-      request?.abort();
+      flight.cancel();
     }
 
     function visibilityChanged() {
       if (document.visibilityState !== "visible") stop();
       else if (timer === undefined) {
-        void poll();
+        poll();
         timer = window.setInterval(poll, interval);
       }
     }

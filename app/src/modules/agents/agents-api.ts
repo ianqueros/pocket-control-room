@@ -1,6 +1,6 @@
 import { z } from "zod";
+import { ApiError, requestApi } from "../../core/api";
 import { agentsKey } from "./agents-key";
-import { ApiError, requestApi } from "./api";
 
 const path = "/api/agents";
 const id = z.string().min(1);

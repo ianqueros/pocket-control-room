@@ -5,8 +5,8 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 fixtures="$(mktemp -d)"
 export COMPOSE_PROJECT_NAME="pocket-e2e-$$"
 export COMPOSE_FILE="$PWD/compose.yaml:$PWD/app/e2e/compose.yaml"
-export POCKET_TASKS_DIR="$fixtures"
-export POCKET_MANIFEST_DIR="$fixtures"
+export POCKET_TASKS_DIR="$fixtures/tasks"
+export POCKET_MANIFEST_DIR="$fixtures/manifest"
 export POCKET_HTTP_PORT=0
 export POCKET_PUBLIC_HTTP_PORT=0
 export POCKET_TASKS_BASE_URL=http://tasks:8080
@@ -18,7 +18,7 @@ export POCKET_E2E_WORKSTATION_REPORT_TOKEN="$(openssl rand -hex 32)"
 export POCKET_CHECKS_FILE="$PWD/app/e2e/checks.json"
 export POCKET_E2E_PROBE_STATE="$fixtures/probe-state"
 export POCKET_ALERTS_SOURCE="$POCKET_E2E_PROBE_STATE/alerts.json"
-export POCKET_CONFIG_DIR="$fixtures" POCKET_CONFIG_UID="$(id -u)" POCKET_CONFIG_GID="$(id -g)"
+export POCKET_CONFIG_DIR="$fixtures/credentials" POCKET_CONFIG_UID="$(id -u)" POCKET_CONFIG_GID="$(id -g)"
 cleanup() {
   if [[ -n "${tls_pid:-}" ]]; then
     kill "$tls_pid" 2>/dev/null || true
@@ -28,47 +28,51 @@ cleanup() {
   rm -rf -- "$fixtures"
 }
 trap cleanup EXIT
-chmod 755 "$fixtures"
-mkdir -p -- "$fixtures"/{doing,completed,backlog,probe-state}
+mkdir -p -- "$POCKET_TASKS_DIR"/{doing,completed,backlog} "$POCKET_MANIFEST_DIR" "$POCKET_E2E_PROBE_STATE"
+mkdir -m 700 -- "$POCKET_CONFIG_DIR"
 # Keep the real server policy, but exercise recovery without waiting five minutes.
 jq '.recovery_seconds = 2' alerts.example.json > "$POCKET_E2E_PROBE_STATE/alerts.json"
-printf '123:test-telegram-token\n' > "$fixtures/telegram_bot_token"
-printf '456\n' > "$fixtures/telegram_chat_id"
-printf 'test-resend-key\n' > "$fixtures/resend_api_key"
-printf '{"homelab":"%s","workstation":"%s"}\n' \
-  "$(printf '%s' "$POCKET_E2E_HOMELAB_REPORT_TOKEN" | sha256sum | cut -d ' ' -f 1)" \
-  "$(printf '%s' "$POCKET_E2E_WORKSTATION_REPORT_TOKEN" | sha256sum | cut -d ' ' -f 1)" \
-  > "$fixtures/report-token-hashes.json"
-cat > "$fixtures/doing/alpha.md" <<'EOF'
+(
+  umask 077
+  printf '123:test-telegram-token\n' > "$POCKET_CONFIG_DIR/telegram_bot_token"
+  printf '456\n' > "$POCKET_CONFIG_DIR/telegram_chat_id"
+  printf 'test-resend-key\n' > "$POCKET_CONFIG_DIR/resend_api_key"
+  printf '{"homelab":"%s","workstation":"%s"}\n' \
+    "$(printf '%s' "$POCKET_E2E_HOMELAB_REPORT_TOKEN" | sha256sum | cut -d ' ' -f 1)" \
+    "$(printf '%s' "$POCKET_E2E_WORKSTATION_REPORT_TOKEN" | sha256sum | cut -d ' ' -f 1)" \
+    > "$POCKET_CONFIG_DIR/report-token-hashes.json"
+  openssl rand -hex 32 > "$POCKET_CONFIG_DIR/gateway-proof"
+)
+cat > "$POCKET_TASKS_DIR/doing/alpha.md" <<'EOF'
 # Alpha review
 
 The brief for Alpha.
 EOF
-cat > "$fixtures/doing/alpha-result.md" <<'EOF'
+cat > "$POCKET_TASKS_DIR/doing/alpha-result.md" <<'EOF'
 # Alpha result
 
 The first result is ready. See the [completed brief](../completed/closed.md#notes).
 
 <script>document.title = 'Unsafe'</script>
 EOF
-cat > "$fixtures/completed/closed.md" <<'EOF'
+cat > "$POCKET_TASKS_DIR/completed/closed.md" <<'EOF'
 # Closed task
 
 ## Notes
 
 These are the archived notes.
 EOF
-cat > "$fixtures/completed/closed-result.md" <<'EOF'
+cat > "$POCKET_TASKS_DIR/completed/closed-result.md" <<'EOF'
 # Closed result
 
 This result is archived.
 EOF
-printf '# Waiting task\n\nThis task has no result yet.\n' > "$fixtures/doing/waiting.md"
-printf '# Later task\n' > "$fixtures/backlog/later.md"
-printf '# Invalid filename\n' > "$fixtures/doing/Bad_Name.md"
-mkdir -p -- "$fixtures/completed/images"
-cp app/e2e/fixtures/wide.png "$fixtures/completed/images/wide.png"
-cat > "$fixtures/doing/diagrams.md" <<'EOF'
+printf '# Waiting task\n\nThis task has no result yet.\n' > "$POCKET_TASKS_DIR/doing/waiting.md"
+printf '# Later task\n' > "$POCKET_TASKS_DIR/backlog/later.md"
+printf '# Invalid filename\n' > "$POCKET_TASKS_DIR/doing/Bad_Name.md"
+mkdir -p -- "$POCKET_TASKS_DIR/completed/images"
+cp app/e2e/fixtures/wide.png "$POCKET_TASKS_DIR/completed/images/wide.png"
+cat > "$POCKET_TASKS_DIR/doing/diagrams.md" <<'EOF'
 # Diagram task
 
 ```mermaid
@@ -85,7 +89,7 @@ flowchart LR
   Broken -->
 ```
 EOF
-chmod -R a+rX "$fixtures"
+chmod -R a+rX "$POCKET_TASKS_DIR" "$POCKET_MANIFEST_DIR" "$POCKET_E2E_PROBE_STATE"
 
 # Reserve two distinct origins on one RP ID before Compose reads its environment.
 # Keep existing browser tests on private HTTP; only WebAuthn tests use this local TLS pair.
@@ -109,6 +113,25 @@ printf '%s %s\n' "$POCKET_E2E_URL" "http://$(docker compose port app 8081)" >&"$
 for attempt in {1..30}; do
   if curl -fsS --max-time 1 -H "Tailscale-User-Login: $POCKET_OWNER_LOGIN" "$POCKET_E2E_URL/api/health" >/dev/null 2>&1 &&
      curl -fsS --max-time 1 -H "Tailscale-User-Login: $POCKET_OWNER_LOGIN" "$POCKET_E2E_URL/api/tasks" >/dev/null 2>&1; then
+    # The backend networks must not be able to reach the gateway's trusted listeners.
+    ingress_ip="$(docker compose exec -T app node -e '
+      require("node:dns").lookup(process.env.POCKET_INGRESS_HOST, (error, address) => {
+        if (error) throw error;
+        console.log(address);
+      });
+    ')"
+    docker compose exec -T server python - "$ingress_ip" <<'PY'
+import sys
+from socket import create_connection, gethostbyname
+
+for address in (gethostbyname("app"), sys.argv[1]):
+    for port in (8080, 8081):
+        try:
+            with create_connection((address, port), timeout=1):
+                raise SystemExit(f"Gateway listener {port} is reachable from the backend")
+        except (ConnectionRefusedError, TimeoutError):
+            pass
+PY
     docker compose exec -T server python - < app/e2e/collector-report.py
     docker compose exec -T server python - policy < app/e2e/collector-report.py
     docker compose up -d --no-build --no-deps worker

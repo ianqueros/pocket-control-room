@@ -46,8 +46,6 @@ export function postApi(
   headers: Record<string, string>,
   signal: AbortSignal,
   status: number,
-  body?: BodyInit,
-  alternateStatus?: number,
 ) {
-  return requestApi(path, { method: "POST", headers, signal, body }, status, alternateStatus);
+  return requestApi(path, { method: "POST", headers, signal }, status);
 }

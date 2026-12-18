@@ -102,7 +102,7 @@ function withLightness([, C, h]: Rgb, L: number) {
  * Returns the color unchanged when it already reaches `min` contrast on every surface.
  * Otherwise moves its lightness (darker on light surfaces, lighter on dark) just far enough.
  */
-export function readable(hex: string, surfaces: string[], min: number) {
+function readable(hex: string, surfaces: string[], min: number) {
   const passes = (color: string) => surfaces.every((surface) => contrast(color, surface) >= min);
   if (passes(hex)) return hex;
   const lch = toOklch(hex);

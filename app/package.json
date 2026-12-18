@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit",
-    "lint": "oxlint .",
+    "build": "pnpm typecheck && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.gateway.json",
+    "lint": "oxlint . && knip",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "test": "vitest run",
@@ -19,13 +19,12 @@
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "marked": "16.4.2",
-    "material-symbols": "0.50.0",
     "mermaid": "12.4.1",
     "react": "19.2.8",
     "react-dom": "19.2.8",
-    "react-router-dom": "7.18.3",
+    "react-router-dom": "7.18.8",
     "tailwind-merge": "3.7.3",
-    "zod": "4.5.4"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@playwright/test": "1.61.0",
@@ -34,6 +33,7 @@
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.5",
     "@vitejs/plugin-react": "6.1.1",
+    "knip": "6.56.2",
     "oxfmt": "0.55.0",
     "oxlint": "1.70.0",
     "tailwindcss": "4.2.2",

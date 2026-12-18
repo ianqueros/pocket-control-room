@@ -7,7 +7,6 @@ import { Evidence, EvidenceJson } from "../../shared/components/Evidence";
 import { Icon } from "../../shared/components/Icon";
 import { Button } from "../../shared/components/ui/button";
 import { cn } from "../../shared/lib/utils";
-import { IncidentHistory } from "../alerts/Incidents";
 import {
   acceptBaseline,
   checkPath,
@@ -18,6 +17,7 @@ import {
   type CheckRun,
 } from "./api";
 import { ChecksAvailability, PendingDuration, StatusBadge, statuses } from "./CheckStatus";
+import { IncidentHistory } from "./Incidents";
 
 function DefinitionField({ label, children }: { label: string; children: ReactNode }) {
   return (

@@ -20,7 +20,7 @@ export function renderMarkdownText(text: string): string {
   return markdownText.parse(text, { async: false });
 }
 
-export type MarkdownPart = { kind: "html"; html: string } | { kind: "mermaid"; source: string };
+type MarkdownPart = { kind: "html"; html: string } | { kind: "mermaid"; source: string };
 
 // Goldmark and Marked render a ```mermaid fence in this form, with HTML-escaped code text.
 const mermaidBlock = /<pre><code class="language-mermaid">([\s\S]*?)<\/code><\/pre>\n?/g;

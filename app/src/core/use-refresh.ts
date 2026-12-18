@@ -1,8 +1,8 @@
 import { useEffect, useReducer, type Dispatch } from "react";
 import { initialRemote, refreshFailure, refreshRemote, type Refresh } from "./remote";
+import { singleFlight } from "./single-flight";
 
 const REFRESH_INTERVAL_MS = 30_000;
-const REQUEST_TIMEOUT_MS = 8_000;
 
 export function useRefresh<T>(
   load: (signal: AbortSignal) => Promise<T>,
@@ -10,48 +10,34 @@ export function useRefresh<T>(
   refreshKey: number,
 ) {
   useEffect(() => {
-    let active: AbortController | null = null;
-
-    function cancel() {
-      active?.abort();
-      active = null;
-    }
+    const flight = singleFlight(
+      (signal) => {
+        dispatch({ type: "started" });
+        return load(signal);
+      },
+      (value) => dispatch({ type: "received", value, at: Date.now() }),
+      (error) => dispatch(refreshFailure(error)),
+    );
 
     function offline() {
-      cancel();
+      flight.cancel();
       dispatch({ type: "lost" });
     }
 
-    async function refresh() {
-      if (active) return;
-      if (!navigator.onLine) {
-        offline();
-        return;
-      }
-      const request = new AbortController();
-      active = request;
-      const timeout = window.setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS);
-      dispatch({ type: "started" });
-      try {
-        const value = await load(request.signal);
-        if (active === request) dispatch({ type: "received", value, at: Date.now() });
-      } catch (error) {
-        if (active === request) dispatch(refreshFailure(error));
-      } finally {
-        window.clearTimeout(timeout);
-        if (active === request) active = null;
-      }
+    function refresh() {
+      if (navigator.onLine) void flight.run();
+      else offline();
     }
 
     function foreground() {
-      if (document.visibilityState === "visible") void refresh();
+      if (document.visibilityState === "visible") refresh();
     }
 
     function restored(event: PageTransitionEvent) {
       if (event.persisted) foreground();
     }
 
-    void refresh();
+    refresh();
     const timer = window.setInterval(foreground, REFRESH_INTERVAL_MS);
     document.addEventListener("visibilitychange", foreground);
     window.addEventListener("focus", foreground);
@@ -59,7 +45,7 @@ export function useRefresh<T>(
     window.addEventListener("offline", offline);
     window.addEventListener("online", foreground);
     return () => {
-      cancel();
+      flight.cancel();
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", foreground);
       window.removeEventListener("focus", foreground);

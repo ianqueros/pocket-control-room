@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { expect, test, type Page, type Route } from "@playwright/test";
-import type { Agent, MessagesPage, PasswordPrompt, PromptRequest } from "../src/core/agents-api";
+import type {
+  Agent,
+  MessagesPage,
+  PasswordPrompt,
+  PromptRequest,
+} from "../src/modules/agents/agents-api";
 
 const primary = "wA:p1";
 const secondary = "wB:p2";
@@ -250,6 +255,52 @@ test("agent composer retains files and drafts across navigation and conflicts @w
   ).toBe(0);
 });
 
+test("replacing a pane session clears its old draft conflict without sending @webkit", async ({
+  page,
+}) => {
+  let current = latestBefore;
+  const submissions: PromptRequest[] = [];
+  await seedKey(page);
+  await page.route(api, async (route) => {
+    if (await rejectInvalidKey(route)) return;
+    const path = decodeURIComponent(new URL(route.request().url()).pathname);
+    if (path === "/api/agents") return route.fulfill({ json: { agents } });
+    if (path === "/api/agents/password-prompts") return route.fulfill({ json: { prompts: [] } });
+    if (path === endpoint(primary)) return route.fulfill({ json: current });
+    if (path !== `/api/agents/${primary}/prompt`) return route.fulfill({ status: 404 });
+    submissions.push(route.request().postDataJSON());
+    if (submissions.length > 1) return route.fulfill({ status: 204 });
+    return route.fulfill({
+      status: 409,
+      json: {
+        error: "Draft",
+        code: "draft_present",
+        draft: "Draft in the old session",
+        draft_sha256: "c".repeat(64),
+      },
+    });
+  });
+
+  await page.goto(panePath(primary));
+  const composer = page.getByRole("textbox", { name: "Message" });
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  const append = page.getByRole("button", { name: "Append" });
+  const text = "Keep my local draft";
+  await composer.fill(text);
+  await send.click();
+  await expect(append).toBeVisible();
+
+  current = latestAfter;
+  await expect(page.getByText("New session loaded.")).toBeVisible();
+  await expect(append).toHaveCount(0);
+  await expect(composer).toHaveValue(text);
+  await send.click();
+  await expect(page.getByText("Message sent.")).toBeVisible();
+  expect(submissions).toEqual(
+    [beforeSession, afterSession].map((session_id) => ({ text, upload_ids: [], session_id })),
+  );
+});
+
 test("agent composer shows an unsent omp draft and sends only after Overwrite, Append, or Cancel @webkit", async ({
   page,
 }) => {
@@ -259,6 +310,7 @@ test("agent composer shows an unsent omp draft and sends only after Overwrite, A
   const changedSum = "d".repeat(64);
   const submissions: PromptRequest[] = [];
   let changeOnce = false;
+  let sessionAvailable = true;
   await seedKey(page);
   await page.route(api, async (route) => {
     if (await rejectInvalidKey(route)) return;
@@ -266,7 +318,10 @@ test("agent composer shows an unsent omp draft and sends only after Overwrite, A
     const path = decodeURIComponent(new URL(req.url()).pathname);
     if (path === "/api/agents") return route.fulfill({ json: { agents } });
     if (path === "/api/agents/password-prompts") return route.fulfill({ json: { prompts: [] } });
-    if (path === endpoint(primary)) return route.fulfill({ json: latestAfter });
+    if (path === endpoint(primary))
+      return sessionAvailable
+        ? route.fulfill({ json: latestAfter })
+        : route.fulfill({ status: 404 });
     if (path !== `/api/agents/${primary}/prompt`) return route.fulfill({ status: 404 });
     const body: PromptRequest = req.postDataJSON();
     submissions.push(body);
@@ -291,7 +346,7 @@ test("agent composer shows an unsent omp draft and sends only after Overwrite, A
   const panel = page.getByRole("region", { name: /already holds an unsent draft/ });
   const options = ["Overwrite", "Append", "Cancel"];
 
-  // Cancel changes nothing: no second request, and the Pocket draft stays.
+  // Losing the session blocks sending, but Cancel still unlocks the retained Pocket draft.
   await composer.fill("/help");
   await send.click();
   await expect(panel).toBeVisible();
@@ -300,13 +355,20 @@ test("agent composer shows an unsent omp draft and sends only after Overwrite, A
   for (const name of options) await expect(panel.getByRole("button", { name })).toBeVisible();
   await expect(composer).toBeDisabled();
   await expect(send).toBeDisabled();
+  sessionAvailable = false;
+  await expect(page.getByText("No conversation is available for this pane.")).toBeVisible();
+  for (const name of ["Overwrite", "Append"])
+    await expect(panel.getByRole("button", { name })).toBeDisabled();
   await panel.getByRole("button", { name: "Cancel" }).click();
   await expect(panel).toHaveCount(0);
   await expect(page.getByText(/Nothing was sent and the omp draft was not changed/)).toBeVisible();
   await expect(composer).toHaveValue("/help");
+  await expect(composer).toBeEditable();
+  await expect(send).toBeDisabled();
   expect(submissions).toHaveLength(1);
 
-  // Append sends as before, with the draft kept by omp.
+  // Append sends as before once the current session is available again.
+  sessionAvailable = true;
   await send.click();
   await panel.getByRole("button", { name: "Append" }).click();
   await expect(page.getByText("Message sent.")).toBeVisible();
@@ -485,7 +547,7 @@ test("agent messages scroll by touch and a mid-list drag down does not refresh @
   const y = box.y + box.height / 2;
   const cdp = await page.context().newCDPSession(page);
   // A finger moving by `distance` pixels in 10 px steps; positive is down.
-  async function swipe(distance: number) {
+  async function swipe(distance: number, beforeRelease?: () => Promise<void>) {
     const step = Math.sign(distance) * 10;
     let at = y - distance / 2;
     await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: at }] });
@@ -495,8 +557,13 @@ test("agent messages scroll by touch and a mid-list drag down does not refresh @
         type: "touchMove",
         touchPoints: [{ x, y: at }],
       });
-      await page.waitForTimeout(16);
+      await page.evaluate(() => {
+        const frame = Promise.withResolvers<void>();
+        requestAnimationFrame(() => frame.resolve());
+        return frame.promise;
+      });
     }
+    await beforeRelease?.();
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
 
@@ -518,9 +585,8 @@ test("agent messages scroll by touch and a mid-list drag down does not refresh @
   // Dragging down in the middle of the list is reading, not pull-to-refresh.
   const before = health;
   await expect(page.getByText(/to refresh$/)).toHaveCount(0);
-  await swipe(300);
-  await expect(page.getByText(/to refresh$/)).toHaveCount(0);
-  await page.waitForTimeout(300);
+  await swipe(150, () => expect(page.getByText(/to refresh$/)).toHaveCount(0));
+  await expect.poll(async () => (await state()).top).toBeLessThan(end.top - 100);
   expect(health).toBe(before);
 });
 

@@ -10,6 +10,7 @@ FROM node:24-bookworm-slim
 WORKDIR /app
 COPY --from=build /app/dist ./dist
 COPY gateway.mjs ./
+COPY gateway ./gateway
 USER 10001:10001
 EXPOSE 8080 8081
 CMD ["node", "gateway.mjs"]

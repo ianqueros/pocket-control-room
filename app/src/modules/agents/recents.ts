@@ -1,4 +1,4 @@
-import type { Agent } from "../../core/agents-api";
+import type { Agent } from "./agents-api";
 
 const storageKey = "pocket-agents-recent";
 

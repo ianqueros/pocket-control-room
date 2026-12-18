@@ -1,4 +1,4 @@
-import type { MessagesPage } from "../../core/agents-api";
+import type { MessagesPage } from "./agents-api";
 
 export function mergeLatest(current: MessagesPage | null, latest: MessagesPage): MessagesPage {
   if (!current || current.session_id !== latest.session_id || !latest.next_before) return latest;

@@ -1,0 +1,12 @@
+{
+  "entry": [
+    "src/main.tsx",
+    "src/shared/markdown/diagram-frame.ts",
+    "gateway.mjs",
+    "playwright.config.ts",
+    "e2e/{probe,tls-proxy}.mjs",
+    "e2e/*.spec.ts",
+    "scripts/readme-screenshots.mjs"
+  ],
+  "playwright": false
+}

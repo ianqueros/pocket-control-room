@@ -8,13 +8,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Link, useParams } from "react-router-dom";
-import {
-  getAgentMessages,
-  paneIdSchema,
-  type AgentMessage,
-  type MessagesPage,
-} from "../../core/agents-api";
-import { agentsRoute } from "../../core/agents-routes";
 import { ApiError } from "../../core/api";
 import { useVisiblePoll } from "../../core/use-visible-poll";
 import { Icon } from "../../shared/components/Icon";
@@ -22,6 +15,8 @@ import { Button, buttonVariants } from "../../shared/components/ui/button";
 import { cn } from "../../shared/lib/utils";
 import { Markdown } from "../../shared/markdown/Markdown";
 import { renderMarkdownText } from "../../shared/markdown/markdown-blocks";
+import { getAgentMessages, paneIdSchema, type AgentMessage, type MessagesPage } from "./agents-api";
+import { agentsRoute } from "./agents-routes";
 import { Composer } from "./Composer";
 import { drafts } from "./drafts";
 import { mergeLatest, prependOlder } from "./messages";

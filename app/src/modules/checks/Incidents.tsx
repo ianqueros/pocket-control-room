@@ -2,9 +2,9 @@ import { Link } from "react-router-dom";
 import type { Remote } from "../../core/remote";
 import { DateTime } from "../../shared/components/DateTime";
 import { Evidence, EvidenceJson } from "../../shared/components/Evidence";
-import { checkPath } from "../checks/api";
-import { ArrowSlot, ChecksAvailability, StatusBadge, statusRow } from "../checks/CheckStatus";
-import type { Alerts, Incident } from "./api";
+import type { Alerts, Incident } from "../alerts/api";
+import { checkPath } from "./api";
+import { ArrowSlot, ChecksAvailability, StatusBadge, statusRow } from "./CheckStatus";
 
 function IncidentDetails({ incident }: { incident: Incident }) {
   return (

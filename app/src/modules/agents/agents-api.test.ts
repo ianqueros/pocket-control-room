@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getApi, postApi } from "../../core/api";
 import {
   getAgentMessages,
   getAgents,
@@ -8,7 +9,6 @@ import {
   uploadAgentImage,
 } from "./agents-api";
 import { agentsKey } from "./agents-key";
-import { getApi, postApi } from "./api";
 
 const signal = new AbortController().signal;
 const pane = {

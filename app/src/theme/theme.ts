@@ -1,7 +1,8 @@
 // Pocket theme: every color, radius and font token. Components read these tokens only.
-// Edit this file and rebuild to change the whole app; see README.md beside it.
+// Edit this file and rebuild to change the whole app. Set each color once: per scheme, tokens.ts
+// adjusts only its lightness until text reaches minContrast, and the tests check WCAG AA.
 
-import type { ThemeConfig } from "./tokens";
+import type { ThemeConfig } from "./tokens.ts";
 
 export const theme: ThemeConfig = {
   // Brand accents for links, focus, active states and key highlights. Do not use them for large fills.

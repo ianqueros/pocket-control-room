@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { MessagesPage } from "../../core/agents-api";
+import type { MessagesPage } from "./agents-api";
 import { mergeLatest, prependOlder } from "./messages";
 
 function page(session_id: string, ids: string[], next_before?: string): MessagesPage {

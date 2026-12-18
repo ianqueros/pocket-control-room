@@ -45,9 +45,12 @@ describe("agent drafts", () => {
   it("keeps the Pocket draft while the omp draft decision is pending, cancelled, or resolved", () => {
     const store = createDraftStore();
     const conflict = {
-      code: "draft_present",
-      draft: "omp draft",
-      draft_sha256: "a".repeat(64),
+      session: "current",
+      details: {
+        code: "draft_present",
+        draft: "omp draft",
+        draft_sha256: "a".repeat(64),
+      },
     } as const;
     store.dispatch(pane, { type: "text", text: "/help" });
     store.dispatch(pane, { type: "send-started" });

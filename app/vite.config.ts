@@ -1,9 +1,9 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vitest/config";
-import { manifest } from "./src/theme/manifest";
-import { theme } from "./src/theme/theme";
-import { palette, themeCss } from "./src/theme/tokens";
+import { manifest } from "./src/theme/manifest.ts";
+import { theme } from "./src/theme/theme.ts";
+import { palette, themeCss } from "./src/theme/tokens.ts";
 
 const themeModule = "virtual:pocket-theme.css";
 

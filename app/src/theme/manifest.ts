@@ -1,4 +1,4 @@
-import { palette, type ThemeConfig } from "./tokens";
+import { palette, type ThemeConfig } from "./tokens.ts";
 
 /** The PWA manifest. The build writes it to /manifest.webmanifest with the dark theme colors. */
 export function manifest(config: ThemeConfig) {

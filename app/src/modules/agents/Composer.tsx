@@ -1,11 +1,11 @@
 import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { Button } from "../../shared/components/ui/button";
 import {
   sendAgentPrompt,
   uploadAgentImage,
   type DraftAction,
   type PromptResult,
-} from "../../core/agents-api";
-import { Button } from "../../shared/components/ui/button";
+} from "./agents-api";
 import { drafts, type Draft, type ImageDraft, type PromptOutcome } from "./drafts";
 
 const imageTypes = ["image/png", "image/jpeg", "image/webp"];
@@ -35,16 +35,16 @@ function Attachment({
   remove: () => void;
   retry: () => void;
 }) {
-  const [url, setUrl] = useState("");
+  const preview = useRef<HTMLImageElement>(null);
   useEffect(() => {
-    const preview = URL.createObjectURL(image.file);
-    setUrl(preview);
-    return () => URL.revokeObjectURL(preview);
+    const url = URL.createObjectURL(image.file);
+    preview.current!.src = url;
+    return () => URL.revokeObjectURL(url);
   }, [image.file]);
 
   return (
     <li className="flex min-w-0 items-center gap-3 rounded-md border border-border p-2">
-      {url && <img src={url} alt="" className="size-14 shrink-0 rounded-sm object-cover" />}
+      <img ref={preview} alt="" className="size-14 shrink-0 rounded-sm object-cover" />
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-medium" title={image.file.name}>
           {image.file.name}
@@ -88,6 +88,11 @@ export function Composer({
   const field = useId();
   const picker = useRef<HTMLInputElement>(null);
   const [validation, setValidation] = useState("");
+  const conflict = draft.conflict;
+  useEffect(() => {
+    if (session && conflict && conflict.session !== session)
+      drafts.dispatch(pane, { type: "session-observed", session });
+  }, [pane, session, conflict]);
 
   async function upload(image: ImageDraft) {
     try {
@@ -124,9 +129,11 @@ export function Composer({
       !session ||
       current.revision !== draft.revision ||
       current.sending ||
+      current.conflict !== conflict ||
       (!current.text.trim() && !current.images.length)
     )
       return;
+    if (conflict ? !action || conflict.session !== session : action) return;
     const upload_ids: string[] = [];
     for (const image of current.images) {
       if (image.phase !== "ready") return;
@@ -149,16 +156,17 @@ export function Composer({
       result = "failed";
     }
     if (typeof result === "object")
-      drafts.dispatch(pane, { type: "draft-conflict", conflict: result });
+      drafts.dispatch(pane, { type: "draft-conflict", conflict: { session, details: result } });
     else drafts.dispatch(pane, { type: "send-finished", outcome: result });
   }
 
   function send(event: FormEvent) {
     event.preventDefault();
-    if (!drafts.get(pane).conflict) void submit();
+    void submit();
   }
 
-  const locked = draft.sending || draft.conflict !== null;
+  const locked = draft.sending || conflict !== null;
+  const canResolve = conflict !== null && conflict.session === session;
   const canSend =
     session &&
     !locked &&
@@ -215,36 +223,40 @@ export function Composer({
           {draft.sending ? "Sending…" : "Send"}
         </Button>
       </div>
-      {draft.conflict && (
+      {conflict && (
         <section
           aria-labelledby={`${field}-draft`}
           className="space-y-2 rounded-md border border-warn/60 p-3"
         >
           <h2 id={`${field}-draft`} className="text-sm font-semibold">
-            {draft.conflict.code === "draft_changed"
+            {conflict.details.code === "draft_changed"
               ? "The draft in the omp composer changed."
               : "The omp composer already holds an unsent draft."}
           </h2>
           <pre className="max-h-40 overflow-auto rounded-md bg-muted px-3 py-2 text-sm break-words whitespace-pre-wrap">
-            {draft.conflict.draft}
+            {conflict.details.draft}
           </pre>
           <p className="text-sm text-muted-foreground">
-            Overwrite clears that draft, then sends your message. Append sends the draft together
-            with your message. Cancel changes nothing.
+            {canResolve
+              ? "Overwrite clears that draft, then sends your message. Append sends the draft together with your message. Cancel changes nothing."
+              : "This session is unavailable. You can cancel and keep your Pocket draft."}
           </p>
           <div className="flex flex-wrap gap-2">
             <Button
               className="border-fail/60 text-fail"
+              disabled={!canResolve}
               onClick={() =>
                 void submit({
                   draft_action: "overwrite",
-                  draft_sha256: draft.conflict!.draft_sha256,
+                  draft_sha256: conflict.details.draft_sha256,
                 })
               }
             >
               Overwrite
             </Button>
-            <Button onClick={() => void submit({ draft_action: "append" })}>Append</Button>
+            <Button disabled={!canResolve} onClick={() => void submit({ draft_action: "append" })}>
+              Append
+            </Button>
             <Button variant="ghost" onClick={() => drafts.dispatch(pane, { type: "draft-cancel" })}>
               Cancel
             </Button>

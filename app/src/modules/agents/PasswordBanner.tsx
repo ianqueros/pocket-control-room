@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { sendAgentPassword, type PasswordPrompt } from "../../core/agents-api";
 import { Icon } from "../../shared/components/Icon";
 import { Button } from "../../shared/components/ui/button";
+import { sendAgentPassword, type PasswordPrompt } from "./agents-api";
 
 export function PasswordBanner({
   prompt,

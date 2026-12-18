@@ -72,6 +72,7 @@ test.describe("responsive board", () => {
           await expect(page).toHaveTitle(/^\([1-9]\d*\) Pocket$/);
           await expect(statusHero(page).getByRole("list", { name: "Check counts" })).toBeVisible();
           const background = theme.schemes[colorScheme].background.match(/[0-9a-f]{2}/gi)!;
+          await expect(page.locator(":root")).toHaveCSS("color-scheme", colorScheme);
           await expect(page.locator("body")).toHaveCSS(
             "background-color",
             `rgb(${background.map((hex) => Number.parseInt(hex, 16)).join(", ")})`,
