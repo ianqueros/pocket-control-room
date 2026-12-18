@@ -123,6 +123,41 @@ type completion struct {
 	startedAt time.Time
 }
 
+// Pick the check that has waited longest past its deadline. Once it runs, its
+// deadline advances, so its next run cannot jump ahead of checks still waiting.
+func nextScheduledCheck(checks map[string]*scheduledCheck, now, refreshAt time.Time) (*scheduledCheck, time.Time) {
+	var oldest *scheduledCheck
+	var oldestDue time.Time
+	next := refreshAt
+	for _, check := range checks {
+		if !check.active || check.running {
+			continue
+		}
+		due := check.dueAt()
+		if due.After(now) {
+			if due.Before(next) {
+				next = due
+			}
+			continue
+		}
+		if oldest == nil || due.Before(oldestDue) || (due.Equal(oldestDue) && check.definition.ID < oldest.definition.ID) {
+			oldest, oldestDue = check, due
+		}
+	}
+	return oldest, next
+}
+
+func runScheduledCheck(ctx context.Context, api *checksAPI, prober *prober, canary *networkCanary, definition checkDefinition, lastStart time.Time) completion {
+	startedAt := time.Now()
+	if definition.Type == "canary" {
+		_, startedAt = canary.check(ctx, api, prober, lastStart)
+	} else {
+		outcome := runTarget(ctx, api, prober, canary, definition, startedAt)
+		submitResult(ctx, api, definition.ID, outcome)
+	}
+	return completion{id: definition.ID, startedAt: startedAt}
+}
+
 func runScheduler(ctx context.Context, api *checksAPI, prober *prober, refreshInterval time.Duration) {
 	checks := make(map[string]*scheduledCheck)
 	completed := make(chan completion, maxConcurrentChecks)
@@ -152,36 +187,19 @@ func runScheduler(ctx context.Context, api *checksAPI, prober *prober, refreshIn
 		}
 
 		next := refreshAt
-		for _, check := range checks {
-			if running == maxConcurrentChecks {
-				next = refreshAt
+		for running < maxConcurrentChecks {
+			check, wakeAt := nextScheduledCheck(checks, now, refreshAt)
+			if check == nil {
+				next = wakeAt
 				break
-			}
-			if !check.active || check.running {
-				continue
-			}
-			due := check.dueAt()
-			if due.After(now) {
-				if due.Before(next) {
-					next = due
-				}
-				continue
 			}
 
 			check.running = true
 			running++
-			runs.Add(1)
-			go func(definition checkDefinition, lastStart time.Time, canary *networkCanary) {
-				defer runs.Done()
-				startedAt := time.Now()
-				if definition.Type == "canary" {
-					_, startedAt = canary.check(ctx, api, prober, lastStart)
-				} else {
-					outcome := runTarget(ctx, api, prober, canary, definition, startedAt)
-					submitResult(ctx, api, definition.ID, outcome)
-				}
-				completed <- completion{id: definition.ID, startedAt: startedAt}
-			}(check.definition, check.lastStart, canary)
+			definition, lastStart, network := check.definition, check.lastStart, canary
+			runs.Go(func() {
+				completed <- runScheduledCheck(ctx, api, prober, network, definition, lastStart)
+			})
 		}
 		timer.Reset(time.Until(next))
 		select {

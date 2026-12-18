@@ -164,7 +164,7 @@ cat > "$HOME/pane-input"
 	report("idle")
 
 	headers := mutationHeaders([]string{"application/json"}, []string{"send-prompt"})
-	post := func(input promptRequest) testResponse {
+	post := func(t *testing.T, input promptRequest) testResponse {
 		t.Helper()
 		input.SessionID = session
 		body, err := json.Marshal(input)
@@ -173,7 +173,7 @@ cat > "$HOME/pane-input"
 		}
 		return requestBody(t, client, http.MethodPost, agentsPath+"/"+pane+"/prompt", headers, strings.NewReader(string(body)))
 	}
-	conflict := func(res testResponse, code string) draftConflict {
+	conflict := func(t *testing.T, res testResponse, code string) draftConflict {
 		t.Helper()
 		assertConflict(t, res, code)
 		var c draftConflict
@@ -182,7 +182,7 @@ cat > "$HOME/pane-input"
 		}
 		return c
 	}
-	checkDraftCheck := func(want bool) {
+	checkDraftCheck := func(t *testing.T, want bool) {
 		t.Helper()
 		list := decode[agentList](t, request(t, client, http.MethodGet, agentsPath, ownerHeaders()))
 		page := decode[conversationPage](t, request(t, client, http.MethodGet, agentsPath+"/"+pane+"/messages", ownerHeaders()))
@@ -193,47 +193,52 @@ cat > "$HOME/pane-input"
 	var want strings.Builder
 	paste := func(text string) { want.WriteString("\x1b[200~" + text + "\x1b[201~\r") }
 
-	// No extension socket (session started before install, or not interactive): send as before.
-	checkDraftCheck(false)
-	assertStatus(t, post(promptRequest{Text: "no extension"}), http.StatusNoContent)
-	paste("no extension")
-	// Nothing listens on a leftover socket file: same as no extension.
+	t.Run("no extension", func(t *testing.T) {
+		checkDraftCheck(t, false)
+		assertStatus(t, post(t, promptRequest{Text: "no extension"}), http.StatusNoContent)
+		paste("no extension")
+	})
 	if err := os.MkdirAll(editors, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	os.Chmod(editors, 0o700)
-	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(editors, session+".sock"), Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
+	socket := filepath.Join(editors, session+".sock")
+	removeSocket := func(t *testing.T) {
+		t.Helper()
+		if err := os.Remove(socket); err != nil {
+			t.Error(err)
+		}
 	}
-	stale.SetUnlinkOnClose(false)
-	stale.Close()
-	checkDraftCheck(false)
-	assertStatus(t, post(promptRequest{Text: "stale socket"}), http.StatusNoContent)
-	paste("stale socket")
-	// A non-socket at the path is unsafe: nothing is sent.
-	if err := os.Remove(filepath.Join(editors, session+".sock")); err != nil {
-		t.Fatal(err)
-	}
-	writeFixture(t, filepath.Join(editors, session+".sock"), "", 0o600)
-	assertStatus(t, post(promptRequest{Text: "unsafe socket must not arrive"}), http.StatusServiceUnavailable)
-	if err := os.Remove(filepath.Join(editors, session+".sock")); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("leftover socket is treated as no extension", func(t *testing.T) {
+		stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale.SetUnlinkOnClose(false)
+		stale.Close()
+		t.Cleanup(func() { removeSocket(t) })
+		checkDraftCheck(t, false)
+		assertStatus(t, post(t, promptRequest{Text: "stale socket"}), http.StatusNoContent)
+		paste("stale socket")
+	})
+	t.Run("unsafe socket blocks delivery", func(t *testing.T) {
+		writeFixture(t, socket, "", 0o600)
+		t.Cleanup(func() { removeSocket(t) })
+		assertStatus(t, post(t, promptRequest{Text: "unsafe socket must not arrive"}), http.StatusServiceUnavailable)
+	})
 
 	const draft = "unsent <b>draft</b>\nsecond line"
 	fake := startFakeEditor(t, editors, session, draft)
-	checkDraftCheck(true)
-	fake.forget()
-
-	// A draft without a decision sends nothing and is returned for display.
-	c := conflict(post(promptRequest{Text: "first"}), "draft_present")
-	if c.Draft != draft || c.DraftSHA256 != sha(draft) {
-		t.Fatalf("draft_present: %+v", c)
-	}
-	if text, requests := fake.state(); text != draft || strings.Join(requests, ",") != "get" {
-		t.Fatalf("draft_present touched the composer: %q %v", text, requests)
-	}
+	t.Run("show the draft before sending", func(t *testing.T) {
+		checkDraftCheck(t, true)
+		fake.forget()
+		c := conflict(t, post(t, promptRequest{Text: "first"}), "draft_present")
+		if c.Draft != draft || c.DraftSHA256 != sha(draft) {
+			t.Errorf("draft_present: %+v", c)
+		}
+		if text, requests := fake.state(); text != draft || strings.Join(requests, ",") != "get" {
+			t.Errorf("draft_present touched the composer: %q %v", text, requests)
+		}
+	})
 	for name, input := range map[string]promptRequest{
 		"unknown action":        {Text: "x", DraftAction: "replace"},
 		"overwrite without sum": {Text: "x", DraftAction: draftOverwrite},
@@ -241,74 +246,80 @@ cat > "$HOME/pane-input"
 		"append with sum":       {Text: "x", DraftAction: draftAppend, DraftSHA256: sha(draft)},
 		"sum without action":    {Text: "x", DraftSHA256: sha(draft)},
 	} {
-		t.Run(name, func(t *testing.T) { assertStatus(t, post(input), http.StatusBadRequest) })
+		t.Run(name, func(t *testing.T) { assertStatus(t, post(t, input), http.StatusBadRequest) })
 	}
 
-	// Append keeps the draft; omp receives draft and message as it always did.
-	assertStatus(t, post(promptRequest{Text: "appended", DraftAction: draftAppend}), http.StatusNoContent)
-	paste("appended")
-	if text, _ := fake.state(); text != draft {
-		t.Fatalf("append changed the draft: %q", text)
-	}
+	t.Run("append preserves the draft", func(t *testing.T) {
+		fake.set(draft)
+		assertStatus(t, post(t, promptRequest{Text: "appended", DraftAction: draftAppend}), http.StatusNoContent)
+		paste("appended")
+		if text, _ := fake.state(); text != draft {
+			t.Errorf("append changed the draft: %q", text)
+		}
+	})
 
-	// The draft changed after Pocket showed it: nothing is cleared or sent.
-	fake.set("edited on the keyboard")
-	fake.forget()
-	c = conflict(post(promptRequest{Text: "stale overwrite", DraftAction: draftOverwrite, DraftSHA256: sha(draft)}), "draft_changed")
-	if c.Draft != "edited on the keyboard" || c.DraftSHA256 != sha("edited on the keyboard") {
-		t.Fatalf("draft_changed: %+v", c)
-	}
-	if text, requests := fake.state(); text != "edited on the keyboard" || strings.Join(requests, ",") != "get,clear,get" {
-		t.Fatalf("changed overwrite: %q %v", text, requests)
-	}
+	t.Run("overwrite only the confirmed draft", func(t *testing.T) {
+		fake.set("edited on the keyboard")
+		fake.forget()
+		c := conflict(t, post(t, promptRequest{Text: "stale overwrite", DraftAction: draftOverwrite, DraftSHA256: sha(draft)}), "draft_changed")
+		if c.Draft != "edited on the keyboard" || c.DraftSHA256 != sha("edited on the keyboard") {
+			t.Errorf("draft_changed: %+v", c)
+		}
+		if text, requests := fake.state(); text != "edited on the keyboard" || strings.Join(requests, ",") != "get,clear,get" {
+			t.Errorf("changed overwrite: %q %v", text, requests)
+		}
+		// A slash command must arrive at an empty composer.
+		assertStatus(t, post(t, promptRequest{Text: "/help", DraftAction: draftOverwrite, DraftSHA256: c.DraftSHA256}), http.StatusNoContent)
+		paste("/help")
+		if text, requests := fake.state(); text != "" || strings.Join(requests, ",") != "get,clear,get,get,clear" {
+			t.Errorf("overwrite: %q %v", text, requests)
+		}
+	})
 
-	// Overwrite clears first and then sends, so a slash command arrives at an empty composer.
-	assertStatus(t, post(promptRequest{Text: "/help", DraftAction: draftOverwrite, DraftSHA256: c.DraftSHA256}), http.StatusNoContent)
-	paste("/help")
-	if text, requests := fake.state(); text != "" || strings.Join(requests, ",") != "get,clear,get,get,clear" {
-		t.Fatalf("overwrite: %q %v", text, requests)
-	}
+	t.Run("send when the draft is already empty", func(t *testing.T) {
+		fake.set("")
+		assertStatus(t, post(t, promptRequest{Text: "after empty", DraftAction: draftOverwrite, DraftSHA256: sha(draft)}), http.StatusNoContent)
+		paste("after empty")
+		assertStatus(t, post(t, promptRequest{Text: "empty composer"}), http.StatusNoContent)
+		paste("empty composer")
+	})
 
-	// A draft emptied after the 409 leaves nothing to overwrite; the message is sent.
-	assertStatus(t, post(promptRequest{Text: "after empty", DraftAction: draftOverwrite, DraftSHA256: sha(draft)}), http.StatusNoContent)
-	paste("after empty")
-	assertStatus(t, post(promptRequest{Text: "empty composer"}), http.StatusNoContent)
-	paste("empty composer")
+	t.Run("blocked agent keeps the draft", func(t *testing.T) {
+		fake.set(draft)
+		fake.forget()
+		report("blocked")
+		t.Cleanup(func() { report("idle") })
+		assertConflict(t, post(t, promptRequest{Text: "blocked", DraftAction: draftOverwrite, DraftSHA256: sha(draft)}), "agent_blocked")
+		if text, requests := fake.state(); text != draft || strings.Contains(strings.Join(requests, ","), "clear") {
+			t.Errorf("blocked overwrite cleared the draft: %q %v", text, requests)
+		}
+	})
 
-	// A blocked agent refuses before anything is cleared.
-	fake.set(draft)
-	fake.forget()
-	report("blocked")
-	assertConflict(t, post(promptRequest{Text: "blocked", DraftAction: draftOverwrite, DraftSHA256: sha(draft)}), "agent_blocked")
-	if text, requests := fake.state(); text != draft || strings.Contains(strings.Join(requests, ","), "clear") {
-		t.Fatalf("blocked overwrite cleared the draft: %q %v", text, requests)
-	}
-	report("idle")
+	t.Run("wrong session cannot be trusted", func(t *testing.T) {
+		fake.mu.Lock()
+		fake.id = "33333333-3333-4333-8333-333333333333"
+		fake.mu.Unlock()
+		t.Cleanup(func() {
+			fake.mu.Lock()
+			fake.id = session
+			fake.mu.Unlock()
+		})
+		assertStatus(t, post(t, promptRequest{Text: "wrong session must not arrive", DraftAction: draftAppend}), http.StatusServiceUnavailable)
+	})
 
-	// An extension that answers for another session cannot be trusted.
-	fake.mu.Lock()
-	fake.id = "33333333-3333-4333-8333-333333333333"
-	fake.mu.Unlock()
-	assertStatus(t, post(promptRequest{Text: "wrong session must not arrive", DraftAction: draftAppend}), http.StatusServiceUnavailable)
-	fake.mu.Lock()
-	fake.id = session
-	fake.silent = true
-	fake.mu.Unlock()
-	started := time.Now()
-	assertStatus(t, post(promptRequest{Text: "silent must not arrive", DraftAction: draftAppend}), http.StatusServiceUnavailable)
-	if elapsed := time.Since(started); elapsed > 2500*time.Millisecond {
-		t.Fatalf("silent extension held the request for %v", elapsed)
-	}
+	t.Run("silent extension times out", func(t *testing.T) {
+		fake.mu.Lock()
+		fake.silent = true
+		fake.mu.Unlock()
+		started := time.Now()
+		assertStatus(t, post(t, promptRequest{Text: "silent must not arrive", DraftAction: draftAppend}), http.StatusServiceUnavailable)
+		if elapsed := time.Since(started); elapsed > 2500*time.Millisecond {
+			t.Errorf("silent extension held the request for %v", elapsed)
+		}
+	})
 
 	// Every accepted prompt arrived in order, once; rejected ones never reached the pane.
-	var received []byte
-	await(t, func() bool {
-		received, _ = os.ReadFile(filepath.Join(dir, "pane-input"))
-		return len(received) >= want.Len()
-	}, "all accepted prompts on the isolated PTY")
-	if string(received) != want.String() {
-		t.Fatalf("pane input = %q, want exactly %q", received, want.String())
-	}
+	checkPaneInput(t, dir, want.String())
 }
 
 func TestEditorSocketIsConfined(t *testing.T) {

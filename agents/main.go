@@ -119,7 +119,7 @@ func run(ctx context.Context, cfg config) error {
 	service := &app{owner: cfg.owner, keyHash: cfg.keyHash, herdr: herdr, history: history, uploads: uploads, editors: editorClient{dir: cfg.editors}, rootOwner: rootOwner}
 	rand.Read(service.passwordKey[:])
 	srv := &http.Server{
-		Handler:                      service,
+		Handler:                      service.handler(),
 		DisableGeneralOptionsHandler: true,
 		ReadHeaderTimeout:            5 * time.Second,
 		ReadTimeout:                  time.Minute,

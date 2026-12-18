@@ -167,20 +167,109 @@ func TestSchedulerReconcilesDefinitionsAndCancelsInFlightProbes(t *testing.T) {
 	defer cancel()
 	await(t, longStarted)
 	phase.Store(1) // Remove slow while its probe is running; install short.
-	if got := await(t, posted); got != workerChecksPath+"/short/results:ok" {
-		t.Fatalf("after adding short check, got %s", got)
-	}
+	first := await(t, posted)
+	t.Run("new definition runs while old definition is in flight", func(t *testing.T) {
+		if first != workerChecksPath+"/short/results:ok" {
+			t.Errorf("after adding short check, got %s", first)
+		}
+	})
 	phase.Store(2) // Re-adding slow must not start a second concurrent probe.
-	if got := await(t, posted); got != workerChecksPath+"/short/results:ok" || slowCalls.Load() != 1 {
-		t.Fatalf("after re-adding running check, got %s and %d calls to slow", got, slowCalls.Load())
+	second := await(t, posted)
+	t.Run("re-adding a running check does not start a duplicate", func(t *testing.T) {
+		if second != workerChecksPath+"/short/results:ok" || slowCalls.Load() != 1 {
+			t.Errorf("after re-adding running check, got %s and %d calls to slow", second, slowCalls.Load())
+		}
+	})
+	t.Run("shutdown cancels without submitting a result", func(t *testing.T) {
+		cancel()
+		await(t, schedulerDone)
+		await(t, longCanceled)
+		select {
+		case unexpected := <-posted:
+			t.Errorf("shutdown posted an unexpected result: %s", unexpected)
+		default:
+		}
+	})
+}
+
+func TestSchedulerRunsOverdueChecksBeforeRecheckingUnderSaturation(t *testing.T) {
+	t.Parallel()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+
+	const waitingCount = 2 * maxConcurrentChecks
+	ids := make([]string, maxConcurrentChecks+waitingCount)
+	definitions := make([]checkDefinition, len(ids))
+	release := make(map[string]chan struct{}, len(ids))
+	now := time.Now().UTC()
+	for i := range ids {
+		// Use reverse alphabetical order so picking by ID alone is not enough.
+		id := fmt.Sprintf("check-%02d", len(ids)-i)
+		ids[i] = id
+		definitions[i] = checkDefinition{
+			ID: id, Type: "http", Target: target.URL, IntervalSeconds: 1, TimeoutSeconds: 1,
+			LastRunAt: now.Add(-time.Duration(len(ids)-i+1) * time.Second),
+		}
+		release[id] = make(chan struct{})
 	}
-	cancel()
-	await(t, schedulerDone)
-	await(t, longCanceled)
+
+	posted := make(chan string, len(ids))
+	startTestScheduler(t, newProber(nil), func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == workerChecksPath {
+			json.NewEncoder(w).Encode(definitions)
+			return
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, workerChecksPath+"/"), "/results")
+		slot, ok := release[id]
+		if r.Method != http.MethodPost || !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if run, ok := readPostedResult(t, w, r); !ok || run.Status != "ok" {
+			t.Errorf("check %s failed: %+v", id, run)
+			return
+		}
+		select {
+		case posted <- id:
+		case <-r.Context().Done():
+			return
+		}
+		// A result waiting for the API still occupies the check's slot.
+		select {
+		case <-slot:
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		}
+	})
+
+	initial := make(map[string]bool, maxConcurrentChecks)
+	for range maxConcurrentChecks {
+		initial[await(t, posted)] = true
+	}
+	for _, id := range ids[:maxConcurrentChecks] {
+		if !initial[id] {
+			t.Fatalf("oldest checks should take the initial slots; %s missing from %v", id, initial)
+		}
+	}
+	// Hold every slot until the first check could already be scheduled again.
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
 	select {
-	case unexpected := <-posted:
-		t.Fatalf("shutdown posted an unexpected result: %s", unexpected)
-	default:
+	case extra := <-posted:
+		t.Fatalf("check %s ran with all slots occupied", extra)
+	case <-timer.C:
+	}
+
+	// Free only one slot at a time. Every waiting check must run before the
+	// first check gets another turn, despite all new runs being due as well.
+	close(release[ids[0]])
+	for _, id := range ids[maxConcurrentChecks:] {
+		if got := await(t, posted); got != id {
+			t.Fatalf("freed slot went to %s, want oldest waiting check %s", got, id)
+		}
+		close(release[id])
 	}
 }
 
@@ -276,24 +365,30 @@ func TestSchedulerAttachesOneSharedCanaryVerdictToConcurrentFailures(t *testing.
 		results[post.id] = post.run
 	}
 	canaryRun := results[canary.ID]
-	reasons, _ := canaryRun.Evidence["attempt_errors"].([]any)
-	if canaryRun.Status != "fail" || canaryRun.Canary != nil || submissions.Load() != 1 || requests.Load() != 6 ||
-		canaryRun.Evidence["attempts"] != float64(3) || len(reasons) != 3 {
-		t.Fatalf("canary %+v; %d submissions and %d requests, want one failed run with three attempts on both providers", canaryRun, submissions.Load(), requests.Load())
-	}
-	for _, id := range []string{"broken-1", "broken-2"} {
-		run := results[id]
-		if run.Status != "fail" || run.Canary == nil || run.Canary.CheckID != canary.ID ||
-			run.Canary.Status != "fail" || !run.Canary.RanAt.Equal(canaryRun.RanAt) {
-			t.Fatalf("%s did not carry the shared failed canary verdict: %+v", id, run)
+	t.Run("one failed canary run", func(t *testing.T) {
+		reasons, _ := canaryRun.Evidence["attempt_errors"].([]any)
+		if canaryRun.Status != "fail" || canaryRun.Canary != nil || submissions.Load() != 1 || requests.Load() != 6 ||
+			canaryRun.Evidence["attempts"] != float64(3) || len(reasons) != 3 {
+			t.Errorf("canary %+v; %d submissions and %d requests, want one failed run with three attempts on both providers", canaryRun, submissions.Load(), requests.Load())
 		}
+	})
+	for _, id := range []string{"broken-1", "broken-2"} {
+		t.Run(id+" gets the shared verdict", func(t *testing.T) {
+			run := results[id]
+			if run.Status != "fail" || run.Canary == nil || run.Canary.CheckID != canary.ID ||
+				run.Canary.Status != "fail" || !run.Canary.RanAt.Equal(canaryRun.RanAt) {
+				t.Errorf("%s did not carry the shared failed canary verdict: %+v", id, run)
+			}
+		})
 	}
-	run := results["recovering"]
-	recoveryErrors, _ := run.Evidence["attempt_errors"].([]any)
-	if run.Status != "ok" || run.Canary != nil || run.Evidence["attempts"] != float64(2) ||
-		len(recoveryErrors) != 1 || recoveryErrors[0] != "Unexpected HTTP 502" || recoveringRequests.Load() != 2 {
-		t.Fatalf("successful retry should produce only an OK result without a canary verdict: %+v", run)
-	}
+	t.Run("a recovered target needs no canary verdict", func(t *testing.T) {
+		run := results["recovering"]
+		recoveryErrors, _ := run.Evidence["attempt_errors"].([]any)
+		if run.Status != "ok" || run.Canary != nil || run.Evidence["attempts"] != float64(2) ||
+			len(recoveryErrors) != 1 || recoveryErrors[0] != "Unexpected HTTP 502" || recoveringRequests.Load() != 2 {
+			t.Errorf("successful retry should produce only an OK result without a canary verdict: %+v", run)
+		}
+	})
 }
 
 func TestTargetFailureRefreshesExpiredCanary(t *testing.T) {

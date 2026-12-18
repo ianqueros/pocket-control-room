@@ -91,7 +91,7 @@ func (a *app) passwordPrompts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "Herdr unavailable")
 		return
 	}
-	workspaces, tabs := snapshot.labels()
+	labels := snapshot.labels()
 	prompts := []passwordPrompt{}
 	for _, pane := range snapshot.Panes {
 		prompt, err := a.detectPasswordPrompt(ctx, pane.ID)
@@ -105,8 +105,8 @@ func (a *app) passwordPrompts(w http.ResponseWriter, r *http.Request) {
 		if prompt.line != "" {
 			fingerprint := a.passwordFingerprint(pane, prompt)
 			prompts = append(prompts, passwordPrompt{
-				PaneID: pane.ID, WorkspaceID: pane.WorkspaceID, Workspace: workspaces[pane.WorkspaceID],
-				TabID: pane.TabID, Tab: tabs[pane.TabID], Name: pane.Label,
+				PaneID: pane.ID, WorkspaceID: pane.WorkspaceID, Workspace: labels.workspaces[pane.WorkspaceID],
+				TabID: pane.TabID, Tab: labels.tabs[pane.TabID], Name: pane.Label,
 				Prompt: prompt.line, Fingerprint: hex.EncodeToString(fingerprint[:]),
 			})
 		}
@@ -149,8 +149,11 @@ func (a *app) sendPassword(w http.ResponseWriter, r *http.Request, paneID string
 		passwordChanged(w)
 		return
 	}
+	a.deliverPassword(w, r.Context(), paneID, fingerprint, input.Secret)
+}
 
-	snapshot, err := a.herdr.snapshot(r.Context())
+func (a *app) deliverPassword(w http.ResponseWriter, ctx context.Context, paneID string, fingerprint [sha256.Size]byte, secret json.RawMessage) {
+	snapshot, err := a.herdr.snapshot(ctx)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "Herdr unavailable")
 		return
@@ -159,7 +162,7 @@ func (a *app) sendPassword(w http.ResponseWriter, r *http.Request, paneID string
 		if pane.ID != paneID {
 			continue
 		}
-		prompt, err := a.detectPasswordPrompt(r.Context(), pane.ID)
+		prompt, err := a.detectPasswordPrompt(ctx, pane.ID)
 		if errors.Is(err, errPaneNotFound) {
 			passwordChanged(w)
 			return
@@ -178,7 +181,7 @@ func (a *app) sendPassword(w http.ResponseWriter, r *http.Request, paneID string
 			return
 		}
 		// Herdr cannot condition input on the read result. Queue text and Enter together immediately.
-		err = a.herdr.sendPassword(r.Context(), pane.ID, input.Secret)
+		err = a.herdr.sendPassword(ctx, pane.ID, secret)
 		if errors.Is(err, errPaneNotFound) {
 			passwordChanged(w)
 		} else if err != nil {

@@ -32,84 +32,19 @@ type promptRequest struct {
 }
 
 func (a *app) prompt(w http.ResponseWriter, r *http.Request, pane string) {
-	if r.ContentLength > maxPromptBody {
-		writeError(w, http.StatusRequestEntityTooLarge, "Prompt body exceeds 128 KiB")
+	input, ok := readPrompt(w, r)
+	if !ok {
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, maxPromptBody)
-	defer body.Close()
-	dec := json.NewDecoder(body)
-	dec.DisallowUnknownFields()
-	var input promptRequest
-	err := dec.Decode(&input)
-	if err == nil {
-		var extra json.RawMessage
-		if err = dec.Decode(&extra); err == io.EOF {
-			err = nil
-		} else if err == nil {
-			err = errors.New("extra JSON value")
-		}
-	}
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, "Prompt body exceeds 128 KiB")
-		} else {
-			writeError(w, http.StatusBadRequest, "Invalid prompt JSON")
-		}
+	text, ok := promptText(w, input)
+	if !ok {
 		return
-	}
-	if input.SessionID == "" || len(input.UploadIDs) > maxPromptFiles {
-		writeError(w, http.StatusBadRequest, "Expected a session ID and at most 8 images")
-		return
-	}
-	switch {
-	case input.DraftAction == "" && input.DraftSHA256 == "":
-	case input.DraftAction == draftAppend && input.DraftSHA256 == "":
-	case input.DraftAction == draftOverwrite && sha256Pattern.MatchString(input.DraftSHA256):
-	default:
-		writeError(w, http.StatusBadRequest, "Expected no draft action, append, or overwrite with the draft's SHA-256")
-		return
-	}
-	if len(input.Text) > maxPromptBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "Prompt text exceeds 16 KiB")
-		return
-	}
-	text := strings.ReplaceAll(input.Text, "\r\n", "\n")
-	if hasPromptControl(text) {
-		writeError(w, http.StatusBadRequest, "Prompt contains control characters")
-		return
-	}
-	if strings.TrimSpace(text) == "" {
-		if len(input.UploadIDs) == 0 {
-			writeError(w, http.StatusBadRequest, "Expected prompt text or an image")
-			return
-		}
-		text = ""
 	}
 	if len(input.UploadIDs) > 0 {
-		var prompt strings.Builder
-		prompt.WriteString(text)
-		for i, id := range input.UploadIDs {
-			path, err := a.uploads.resolve(id)
-			switch {
-			case errors.Is(err, errInvalidUploadID):
-				writeError(w, http.StatusBadRequest, "Invalid upload ID")
-				return
-			case errors.Is(err, fs.ErrNotExist):
-				writeError(w, http.StatusNotFound, "Upload not found")
-				return
-			case err != nil:
-				writeError(w, http.StatusServiceUnavailable, "Uploads unavailable")
-				return
-			}
-			if i > 0 || (text != "" && !strings.HasSuffix(text, "\n")) {
-				prompt.WriteByte('\n')
-			}
-			prompt.WriteString("Attached image: ")
-			prompt.WriteString(path)
+		text, ok = a.attachPromptImages(w, text, input.UploadIDs)
+		if !ok {
+			return
 		}
-		text = prompt.String()
 	}
 
 	// Validate against the current occupant, not the list the client last saw.
@@ -134,6 +69,94 @@ func (a *app) prompt(w http.ResponseWriter, r *http.Request, pane string) {
 		return
 	}
 	writeError(w, http.StatusNotFound, "OMP agent not found")
+}
+
+func readPrompt(w http.ResponseWriter, r *http.Request) (promptRequest, bool) {
+	if r.ContentLength > maxPromptBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "Prompt body exceeds 128 KiB")
+		return promptRequest{}, false
+	}
+	body := http.MaxBytesReader(w, r.Body, maxPromptBody)
+	defer body.Close()
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	var input promptRequest
+	err := dec.Decode(&input)
+	if err == nil {
+		var extra json.RawMessage
+		if err = dec.Decode(&extra); err == io.EOF {
+			err = nil
+		} else if err == nil {
+			err = errors.New("extra JSON value")
+		}
+	}
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "Prompt body exceeds 128 KiB")
+		} else {
+			writeError(w, http.StatusBadRequest, "Invalid prompt JSON")
+		}
+		return promptRequest{}, false
+	}
+	return input, true
+}
+
+func promptText(w http.ResponseWriter, input promptRequest) (string, bool) {
+	if input.SessionID == "" || len(input.UploadIDs) > maxPromptFiles {
+		writeError(w, http.StatusBadRequest, "Expected a session ID and at most 8 images")
+		return "", false
+	}
+	switch {
+	case input.DraftAction == "" && input.DraftSHA256 == "":
+	case input.DraftAction == draftAppend && input.DraftSHA256 == "":
+	case input.DraftAction == draftOverwrite && sha256Pattern.MatchString(input.DraftSHA256):
+	default:
+		writeError(w, http.StatusBadRequest, "Expected no draft action, append, or overwrite with the draft's SHA-256")
+		return "", false
+	}
+	if len(input.Text) > maxPromptBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "Prompt text exceeds 16 KiB")
+		return "", false
+	}
+	text := strings.ReplaceAll(input.Text, "\r\n", "\n")
+	if hasPromptControl(text) {
+		writeError(w, http.StatusBadRequest, "Prompt contains control characters")
+		return "", false
+	}
+	if strings.TrimSpace(text) == "" {
+		if len(input.UploadIDs) == 0 {
+			writeError(w, http.StatusBadRequest, "Expected prompt text or an image")
+			return "", false
+		}
+		return "", true
+	}
+	return text, true
+}
+
+func (a *app) attachPromptImages(w http.ResponseWriter, text string, ids []string) (string, bool) {
+	var prompt strings.Builder
+	prompt.WriteString(text)
+	for i, id := range ids {
+		path, err := a.uploads.resolve(id)
+		switch {
+		case errors.Is(err, errInvalidUploadID):
+			writeError(w, http.StatusBadRequest, "Invalid upload ID")
+			return "", false
+		case errors.Is(err, fs.ErrNotExist):
+			writeError(w, http.StatusNotFound, "Upload not found")
+			return "", false
+		case err != nil:
+			writeError(w, http.StatusServiceUnavailable, "Uploads unavailable")
+			return "", false
+		}
+		if i > 0 || (text != "" && !strings.HasSuffix(text, "\n")) {
+			prompt.WriteByte('\n')
+		}
+		prompt.WriteString("Attached image: ")
+		prompt.WriteString(path)
+	}
+	return prompt.String(), true
 }
 
 // deliverPrompt submits text after dealing with an unsent composer draft. herdr pastes at the

@@ -6,15 +6,17 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"log"
 	"mime"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,60 +33,57 @@ type app struct {
 	rootOwner   func(*os.Root) bool
 }
 
-func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	logins := r.Header.Values("Tailscale-User-Login")
-	if len(logins) != 1 || subtle.ConstantTimeCompare([]byte(logins[0]), []byte(a.owner)) != 1 {
-		writeError(w, http.StatusForbidden, "Forbidden")
-		return
+func (a *app) handler() http.Handler {
+	mux := http.NewServeMux()
+	// Use path-only patterns so every method reaches the same JSON error handling.
+	// In particular, HEAD is not a GET and OPTIONS must not enable CORS.
+	mux.HandleFunc("/", unknownAgentRoute)
+	for _, prefix := range []string{"", agentsPath} {
+		mux.HandleFunc(prefix+"/{$}", getOnly(a.list))
+		mux.HandleFunc(prefix+"/password-prompts", getOnly(a.passwordPrompts))
+		mux.HandleFunc(prefix+"/uploads", func(w http.ResponseWriter, r *http.Request) {
+			serveMutation(w, r, "upload-image", a.upload)
+		})
+		mux.HandleFunc(prefix+"/{pane}/messages", getOnly(onPane(a.messages)))
+		mux.HandleFunc(prefix+"/{pane}/prompt", jsonMutation("send-prompt", onPane(a.prompt)))
+		mux.HandleFunc(prefix+"/panes/{pane}/password", jsonMutation("send-password", onPane(a.sendPassword)))
 	}
-	if !validBearer(r.Header.Values("Authorization"), a.keyHash) {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		io.WriteString(w, "{\"error\":\"Unauthorized\"}\n")
-		return
-	}
-	// Serve strips /api/agents when proxying to this socket. Also accept the full API path.
-	path := r.URL.Path
-	if path == agentsPath || strings.HasPrefix(path, agentsPath+"/") {
-		path = path[len(agentsPath):]
-	}
-	switch path {
-	case "", "/":
-		serveGET(w, r, a.list)
-		return
-	case "/password-prompts":
-		serveGET(w, r, a.passwordPrompts)
-		return
-	case "/uploads":
-		serveMutation(w, r, "upload-image", a.upload)
-		return
-	}
-	if rest, ok := strings.CutPrefix(path, "/panes/"); ok {
-		if pane, ok := strings.CutSuffix(rest, "/password"); ok && pane != "" && !strings.Contains(pane, "/") {
-			serveJSONMutation(w, r, "send-password", func(w http.ResponseWriter, r *http.Request) {
-				a.sendPassword(w, r, pane)
-			})
+	mux.HandleFunc(agentsPath, getOnly(a.list))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		logins := r.Header.Values("Tailscale-User-Login")
+		if len(logins) != 1 || subtle.ConstantTimeCompare([]byte(logins[0]), []byte(a.owner)) != 1 {
+			writeError(w, http.StatusForbidden, "Forbidden")
 			return
 		}
-	}
-	pane, action, ok := strings.Cut(strings.TrimPrefix(path, "/"), "/")
-	if ok && pane != "" {
-		switch action {
-		case "messages":
-			serveGET(w, r, func(w http.ResponseWriter, r *http.Request) {
-				a.messages(w, r, pane)
-			})
-			return
-		case "prompt":
-			serveJSONMutation(w, r, "send-prompt", func(w http.ResponseWriter, r *http.Request) {
-				a.prompt(w, r, pane)
-			})
+		if !validBearer(r.Header.Values("Authorization"), a.keyHash) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(w, http.StatusUnauthorized, "Unauthorized")
 			return
 		}
+		if r.URL.Path == "*" {
+			unknownAgentRoute(w, r)
+			return
+		}
+		if !canonicalAgentPath(r.URL) {
+			writeError(w, http.StatusNotFound, "Not Found")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// Reject paths ServeMux would clean or interpret as containing a slash in a pane ID.
+func canonicalAgentPath(u *url.URL) bool {
+	if !strings.HasPrefix(u.Path, "/") || strings.Contains(u.RawPath, "%2F") || strings.Contains(u.RawPath, "%2f") {
+		return false
 	}
+	clean := path.Clean(u.Path)
+	return u.Path == clean || (clean != "/" && strings.TrimSuffix(u.Path, "/") == clean)
+}
+
+func unknownAgentRoute(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		methodNotAllowed(w, http.MethodGet)
 		return
@@ -92,12 +91,20 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "Not Found")
 }
 
-func serveGET(w http.ResponseWriter, r *http.Request, handler http.HandlerFunc) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, http.MethodGet)
-		return
+func getOnly(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, http.MethodGet)
+			return
+		}
+		handler(w, r)
 	}
-	handler(w, r)
+}
+
+func onPane(handler func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		handler(w, r, r.PathValue("pane"))
+	}
 }
 
 func serveMutation(w http.ResponseWriter, r *http.Request, intent string, handler func(http.ResponseWriter, *http.Request, string)) {
@@ -120,14 +127,16 @@ func serveMutation(w http.ResponseWriter, r *http.Request, intent string, handle
 	writeError(w, http.StatusUnsupportedMediaType, "Expected one valid Content-Type")
 }
 
-func serveJSONMutation(w http.ResponseWriter, r *http.Request, intent string, handler http.HandlerFunc) {
-	serveMutation(w, r, intent, func(w http.ResponseWriter, r *http.Request, mediaType string) {
-		if mediaType != "application/json" {
-			writeError(w, http.StatusUnsupportedMediaType, "Expected application/json")
-			return
-		}
-		handler(w, r)
-	})
+func jsonMutation(intent string, handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		serveMutation(w, r, intent, func(w http.ResponseWriter, r *http.Request, mediaType string) {
+			if mediaType != "application/json" {
+				writeError(w, http.StatusUnsupportedMediaType, "Expected application/json")
+				return
+			}
+			handler(w, r)
+		})
+	}
 }
 
 func methodNotAllowed(w http.ResponseWriter, allow string) {
@@ -160,38 +169,60 @@ func (a *app) list(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "Herdr unavailable")
 		return
 	}
-	workspaces, tabs := snapshot.labels()
-	panes := make(map[string]string, len(snapshot.Panes))
-	for _, pane := range snapshot.Panes {
-		panes[pane.ID] = pane.Label
-	}
-	agents := make([]agent, 0, len(snapshot.Agents))
-	for _, p := range snapshot.Agents {
-		sessionID, snippet := a.history.summary(p.Session)
-		prompt, _ := a.detectPasswordPrompt(ctx, p.PaneID)
-		agents = append(agents, agent{
-			PaneID: p.PaneID, WorkspaceID: p.WorkspaceID, Workspace: workspaces[p.WorkspaceID],
-			TabID: p.TabID, Tab: tabs[p.TabID], Name: first(p.Name, panes[p.PaneID]),
-			Title: first(p.Title, p.TerminalTitle), Status: agentStatus(p.Status), CWD: first(p.ForegroundCWD, p.CWD),
-			SessionID: sessionID, Preview: snippet, PasswordPrompt: prompt.line != "",
-			DraftCheck: a.editors.available(ctx, sessionID),
+	labels := snapshot.labels()
+	agents := make([]agent, len(snapshot.Agents))
+	const listConcurrency = 4
+	var next atomic.Int64
+	var group sync.WaitGroup
+	for range min(listConcurrency, len(agents)) {
+		group.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(agents) {
+					return
+				}
+				agents[i] = a.describeAgent(ctx, snapshot.Agents[i], labels)
+			}
 		})
 	}
+	group.Wait()
 	writeJSON(w, http.StatusOK, struct {
 		Agents []agent `json:"agents"`
 	}{agents})
 }
 
-func (s *herdrSnapshot) labels() (workspaces, tabs map[string]string) {
-	workspaces = make(map[string]string, len(s.Workspaces))
+func (a *app) describeAgent(ctx context.Context, p herdrAgent, labels snapshotLabels) agent {
+	sessionID, snippet := a.history.summary(p.Session)
+	prompt, _ := a.detectPasswordPrompt(ctx, p.PaneID)
+	return agent{
+		PaneID: p.PaneID, WorkspaceID: p.WorkspaceID, Workspace: labels.workspaces[p.WorkspaceID],
+		TabID: p.TabID, Tab: labels.tabs[p.TabID], Name: first(p.Name, labels.panes[p.PaneID]),
+		Title: first(p.Title, p.TerminalTitle), Status: agentStatus(p.Status), CWD: first(p.ForegroundCWD, p.CWD),
+		SessionID: sessionID, Preview: snippet, PasswordPrompt: prompt.line != "",
+		DraftCheck: a.editors.available(ctx, sessionID),
+	}
+}
+
+type snapshotLabels struct {
+	workspaces, tabs, panes map[string]string
+}
+
+func (s *herdrSnapshot) labels() snapshotLabels {
+	labels := snapshotLabels{
+		workspaces: make(map[string]string, len(s.Workspaces)),
+		tabs:       make(map[string]string, len(s.Tabs)),
+		panes:      make(map[string]string, len(s.Panes)),
+	}
 	for _, ws := range s.Workspaces {
-		workspaces[ws.ID] = ws.Label
+		labels.workspaces[ws.ID] = ws.Label
 	}
-	tabs = make(map[string]string, len(s.Tabs))
 	for _, tab := range s.Tabs {
-		tabs[tab.ID] = tab.Label
+		labels.tabs[tab.ID] = tab.Label
 	}
-	return workspaces, tabs
+	for _, pane := range s.Panes {
+		labels.panes[pane.ID] = pane.Label
+	}
+	return labels
 }
 
 func first(a, b string) string {
@@ -245,22 +276,14 @@ func (a *app) messages(w http.ResponseWriter, r *http.Request, pane string) {
 			writeError(w, http.StatusServiceUnavailable, "Session history unavailable")
 			return
 		}
-		response := conversationPage{messagePage: page, Name: p.Name, Status: agentStatus(p.Status), DraftCheck: a.editors.available(r.Context(), page.SessionID)}
-		for _, workspace := range snapshot.Workspaces {
-			if workspace.ID == p.WorkspaceID {
-				response.Workspace = workspace.Label
-				break
-			}
-		}
-		if response.Name == "" {
-			for _, candidate := range snapshot.Panes {
-				if candidate.ID == p.PaneID {
-					response.Name = candidate.Label
-					break
-				}
-			}
-		}
-		writeJSON(w, http.StatusOK, response)
+		labels := snapshot.labels()
+		writeJSON(w, http.StatusOK, conversationPage{
+			messagePage: page,
+			Workspace:   labels.workspaces[p.WorkspaceID],
+			Name:        first(p.Name, labels.panes[p.PaneID]),
+			Status:      agentStatus(p.Status),
+			DraftCheck:  a.editors.available(r.Context(), page.SessionID),
+		})
 		return
 	}
 	writeError(w, http.StatusNotFound, "Agent session not found")

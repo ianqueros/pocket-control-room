@@ -1,4 +1,4 @@
-// managed by Pocket scripts/install-agents.sh; reinstalling or updating Pocket overwrites this file.
+// managed by Pocket scripts/host/install-agents.sh; reinstalling or updating Pocket overwrites this file.
 // POCKET_AGENTS_DRAFT_EXTENSION=1
 //
 // Lets pocket-agents see and clear the unsent draft in this omp session's composer, so a message

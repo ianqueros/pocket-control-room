@@ -95,13 +95,17 @@ func (s *historyStore) openSession(ref *sessionRef) (openedSession, error) {
 		return openedSession{}, fs.ErrNotExist
 	}
 	real, err := filepath.EvalSymlinks(ref.Value)
+	return s.openSessionPath(ref.Value, real, err)
+}
+
+func (s *historyStore) openSessionPath(path, real string, err error) (openedSession, error) {
 	if errors.Is(err, fs.ErrNotExist) {
-		id, err := s.pendingSessionID(ref.Value)
-		if err != nil || id != "" {
-			return openedSession{pendingID: id}, err
+		id, pendingErr := s.pendingSessionID(path)
+		if pendingErr != nil || id != "" {
+			return openedSession{pendingID: id}, pendingErr
 		}
 		// The leaf appeared. Only the normal confined open can establish its identity now.
-		real, err = filepath.EvalSymlinks(ref.Value)
+		real, err = filepath.EvalSymlinks(path)
 	}
 	if err != nil {
 		return openedSession{}, err
@@ -268,69 +272,76 @@ func (h *sessionHistory) scan(file *os.File) error {
 		if entry.Type == "session" && h.id == "" {
 			h.id = entry.ID
 		}
-		if entry.Type != "message" && entry.Type != "custom_message" {
-			continue
-		}
 		// Payload shape must not determine whether an entry can link the branch.
-		var payload struct {
-			Timestamp  string `json:"timestamp"`
-			CustomType string `json:"customType"`
-			Details    struct {
-				Prompt string `json:"prompt"`
-			} `json:"details"`
-			Message struct {
-				Role    string `json:"role"`
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(line, &payload) != nil {
-			continue
-		}
-		if entry.Type == "custom_message" {
-			// omp stores a user prompt that invokes a skill as a skill-prompt entry. Its
-			// content is the expanded skill; details.prompt is what the user typed.
-			if payload.CustomType == "skill-prompt" && payload.Details.Prompt != "" {
-				if h.messages == nil {
-					h.messages = make(map[string]message)
-				}
-				h.messages[entry.ID] = message{entry.ID, "user", payload.Timestamp, payload.Details.Prompt}
-			}
-			continue
-		}
-		role := payload.Message.Role
-		if role != "user" && role != "assistant" {
-			continue
-		}
-		var text string
-		var joined strings.Builder
-		for _, part := range payload.Message.Content {
-			if part.Type != "text" || part.Text == "" {
-				continue
-			}
-			if text == "" {
-				text = part.Text
-				continue
-			}
-			if joined.Len() == 0 {
-				joined.WriteString(text)
-			}
-			joined.WriteByte('\n')
-			joined.WriteString(part.Text)
-		}
-		if text != "" {
-			if joined.Len() != 0 {
-				text = joined.String()
-			}
+		if msg, ok := entry.message(line); ok {
 			if h.messages == nil {
 				h.messages = make(map[string]message)
 			}
-			h.messages[entry.ID] = message{entry.ID, role, payload.Timestamp, text}
+			h.messages[entry.ID] = msg
 		}
 	}
 	return scan.Err()
+}
+
+type messagePart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func (entry sessionEntry) message(line []byte) (message, bool) {
+	if entry.Type != "message" && entry.Type != "custom_message" {
+		return message{}, false
+	}
+	var payload struct {
+		Timestamp  string `json:"timestamp"`
+		CustomType string `json:"customType"`
+		Details    struct {
+			Prompt string `json:"prompt"`
+		} `json:"details"`
+		Message struct {
+			Role    string        `json:"role"`
+			Content []messagePart `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &payload) != nil {
+		return message{}, false
+	}
+	if entry.Type == "custom_message" {
+		// omp stores the expanded skill as content and what the user typed in details.prompt.
+		if payload.CustomType == "skill-prompt" && payload.Details.Prompt != "" {
+			return message{entry.ID, "user", payload.Timestamp, payload.Details.Prompt}, true
+		}
+		return message{}, false
+	}
+	role := payload.Message.Role
+	if role != "user" && role != "assistant" {
+		return message{}, false
+	}
+	text := joinMessageText(payload.Message.Content)
+	return message{entry.ID, role, payload.Timestamp, text}, text != ""
+}
+
+func joinMessageText(parts []messagePart) string {
+	var text string
+	var joined strings.Builder
+	for _, part := range parts {
+		if part.Type != "text" || part.Text == "" {
+			continue
+		}
+		if text == "" {
+			text = part.Text
+			continue
+		}
+		if joined.Len() == 0 {
+			joined.WriteString(text)
+		}
+		joined.WriteByte('\n')
+		joined.WriteString(part.Text)
+	}
+	if joined.Len() != 0 {
+		return joined.String()
+	}
+	return text
 }
 
 var errCursor = errors.New("unknown message cursor")

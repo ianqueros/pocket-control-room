@@ -88,21 +88,18 @@ fi
 			return os.Geteuid() != 0 && rootOwnedProcess(proc)
 		},
 	})
-	waitForScreen := func(marker string) {
+	waitForScreen := func(t *testing.T, marker string) {
 		t.Helper()
 		await(t, func() bool {
 			visible, err := herdr.visibleTail(t.Context(), pane)
 			return err == nil && strings.Contains(visible, marker)
 		}, marker)
 	}
-	waitForScreen(classicPrompt)
-	if agents := decode[agentList](t, request(t, client, http.MethodGet, agentsPath, ownerHeaders())).Agents; len(agents) != 0 {
-		t.Fatalf("fixture must be a plain pane, got %d agents", len(agents))
-	}
+	waitForScreen(t, classicPrompt)
 	type discovery struct {
 		Prompts []passwordPrompt `json:"prompts"`
 	}
-	getPrompts := func(path string) []passwordPrompt {
+	getPrompts := func(t *testing.T, path string) []passwordPrompt {
 		t.Helper()
 		res := request(t, client, http.MethodGet, path, ownerHeaders())
 		if bytes.Contains(res.body, []byte("fixture tail")) || bytes.Contains(res.body, []byte(fakePassword)) {
@@ -110,23 +107,39 @@ fi
 		}
 		return decode[discovery](t, res).Prompts
 	}
-	if found := getPrompts(agentsPath + "/password-prompts"); found == nil || len(found) != 0 {
-		t.Fatalf("unprivileged sudo-named phishing pane qualified: %+v", found)
-	}
+	t.Run("an untrusted pane cannot impersonate sudo", func(t *testing.T) {
+		if agents := decode[agentList](t, request(t, client, http.MethodGet, agentsPath, ownerHeaders())).Agents; len(agents) != 0 {
+			t.Errorf("fixture must be a plain pane, got %d agents", len(agents))
+		}
+		if found := getPrompts(t, agentsPath+"/password-prompts"); found == nil || len(found) != 0 {
+			t.Errorf("unprivileged sudo-named phishing pane qualified: %+v", found)
+		}
+	})
+
 	trustFixture.Store(true)
-	found := getPrompts(agentsPath + "/password-prompts")
-	if len(found) != 1 || found[0].PaneID != pane || found[0].Workspace != "Password workspace" || found[0].Tab != "Password tab" || found[0].Name != "Password pane" || found[0].Prompt != classicPrompt || found[0].Fingerprint == "" {
-		t.Fatalf("wrong password discovery: %+v", found)
+	found := getPrompts(t, agentsPath+"/password-prompts")
+	oldFingerprint := ""
+	if len(found) == 1 {
+		oldFingerprint = found[0].Fingerprint
 	}
-	oldFingerprint := found[0].Fingerprint
+	t.Run("discover a trusted prompt with pane labels", func(t *testing.T) {
+		if len(found) != 1 || found[0].PaneID != pane || found[0].Workspace != "Password workspace" || found[0].Tab != "Password tab" || found[0].Name != "Password pane" || found[0].Prompt != classicPrompt || oldFingerprint == "" {
+			t.Errorf("wrong password discovery: %+v", found)
+		}
+	})
 
 	writeFixture(t, filepath.Join(dir, "redraw"), "", 0o600)
-	waitForScreen("changed fixture tail")
-	found = getPrompts("/password-prompts")
-	if len(found) != 1 || found[0].Prompt != prompt || found[0].Fingerprint == "" || found[0].Fingerprint == oldFingerprint {
-		t.Fatalf("changing the visible tail did not invalidate the prompt fingerprint: %+v", found)
+	waitForScreen(t, "changed fixture tail")
+	found = getPrompts(t, "/password-prompts")
+	fingerprint := ""
+	if len(found) == 1 {
+		fingerprint = found[0].Fingerprint
 	}
-	fingerprint := found[0].Fingerprint
+	t.Run("redraw changes the fingerprint", func(t *testing.T) {
+		if len(found) != 1 || found[0].Prompt != prompt || fingerprint == "" || fingerprint == oldFingerprint {
+			t.Errorf("changing the visible tail did not invalidate the prompt fingerprint: %+v", found)
+		}
+	})
 	stripped := "/panes/" + pane + "/password"
 	endpoint := agentsPath + stripped
 	goodHeaders := mutationHeaders([]string{"application/json"}, []string{"send-password"})
@@ -142,12 +155,26 @@ fi
 		}
 		return res
 	}
-	trustFixture.Store(false)
-	assertConflict(t, post(t, endpoint, goodHeaders, "unprivileged process must not receive this", fingerprint), "password_prompt_changed")
-	trustFixture.Store(true)
-	assertConflict(t, post(t, endpoint, goodHeaders, "stale must not arrive", oldFingerprint), "password_prompt_changed")
-	assertStatus(t, post(t, endpoint, mutationHeaders([]string{"application/json"}, nil), "no intent must not arrive", fingerprint), http.StatusForbidden)
-	assertStatus(t, post(t, endpoint, mutationHeaders([]string{"text/plain"}, []string{"send-password"}), "wrong type must not arrive", fingerprint), http.StatusUnsupportedMediaType)
+	t.Run("a matching fingerprint still requires a trusted process", func(t *testing.T) {
+		if fingerprint == "" {
+			t.Fatal("no current fingerprint")
+		}
+		trustFixture.Store(false)
+		t.Cleanup(func() { trustFixture.Store(true) })
+		assertConflict(t, post(t, endpoint, goodHeaders, "unprivileged process must not receive this", fingerprint), "password_prompt_changed")
+	})
+	t.Run("stale fingerprint", func(t *testing.T) {
+		if oldFingerprint == "" {
+			t.Fatal("no original fingerprint")
+		}
+		assertConflict(t, post(t, endpoint, goodHeaders, "stale must not arrive", oldFingerprint), "password_prompt_changed")
+	})
+	t.Run("missing intent", func(t *testing.T) {
+		assertStatus(t, post(t, endpoint, mutationHeaders([]string{"application/json"}, nil), "no intent must not arrive", fingerprint), http.StatusForbidden)
+	})
+	t.Run("wrong media type", func(t *testing.T) {
+		assertStatus(t, post(t, endpoint, mutationHeaders([]string{"text/plain"}, []string{"send-password"}), "wrong type must not arrive", fingerprint), http.StatusUnsupportedMediaType)
+	})
 	for _, tc := range []struct{ name, input string }{
 		{"newline", "bad\npassword"}, {"carriage return", "bad\rpassword"}, {"escape", "bad\x1bpassword"},
 		{"tab", "bad\tpassword"}, {"unicode separator", "bad\u2028password"}, {"too long", strings.Repeat("x", 257)},
@@ -156,30 +183,34 @@ fi
 			assertStatus(t, post(t, endpoint, goodHeaders, tc.input, fingerprint), http.StatusBadRequest)
 		})
 	}
-	assertStatus(t, post(t, stripped, goodHeaders, fakePassword, fingerprint), http.StatusNoContent)
-	waitForScreen("fixture shell log:")
-	if result, err := os.ReadFile(filepath.Join(dir, "password-result")); err != nil || string(result) != "ok" {
-		t.Fatalf("fixture did not receive exactly the expected password: %q, %v", result, err)
-	}
-	if prompts := getPrompts(agentsPath + "/password-prompts"); prompts == nil || len(prompts) != 0 {
-		t.Fatalf("a line containing but not matching the sudo prompt qualified: %+v", prompts)
-	}
-	assertConflict(t, post(t, endpoint, goodHeaders, "closed prompt must not arrive", fingerprint), "password_prompt_changed")
+	t.Run("deliver exactly once then reject the closed prompt", func(t *testing.T) {
+		assertStatus(t, post(t, stripped, goodHeaders, fakePassword, fingerprint), http.StatusNoContent)
+		waitForScreen(t, "fixture shell log:")
+		if result, err := os.ReadFile(filepath.Join(dir, "password-result")); err != nil || string(result) != "ok" {
+			t.Errorf("fixture did not receive exactly the expected password: %q, %v", result, err)
+		}
+		if prompts := getPrompts(t, agentsPath+"/password-prompts"); prompts == nil || len(prompts) != 0 {
+			t.Errorf("a line containing but not matching the sudo prompt qualified: %+v", prompts)
+		}
+		t.Run("no further password input", func(t *testing.T) {
+			assertConflict(t, post(t, endpoint, goodHeaders, "closed prompt must not arrive", fingerprint), "password_prompt_changed")
 
-	// Probe only the isolated fixture: the first line after the prompt must be this harmless marker.
-	if _, err := herdr.call(t.Context(), "pane.send_input", map[string]any{
-		"pane_id": pane, "text": "fixture-probe", "keys": []string{"enter"},
-	}, "ok"); err != nil {
-		t.Fatal(err)
-	}
-	var probe []byte
-	await(t, func() bool {
-		probe, _ = os.ReadFile(filepath.Join(dir, "probe-result"))
-		return len(probe) != 0
-	}, "isolated pane probe result")
-	if string(probe) != "no password input" {
-		t.Fatalf("rejected password reached the fixture pane: outcome %q", probe)
-	}
+			// Probe only the isolated fixture: the first line after the prompt must be this harmless marker.
+			if _, err := herdr.call(t.Context(), "pane.send_input", map[string]any{
+				"pane_id": pane, "text": "fixture-probe", "keys": []string{"enter"},
+			}, "ok"); err != nil {
+				t.Fatal(err)
+			}
+			var probe []byte
+			await(t, func() bool {
+				probe, _ = os.ReadFile(filepath.Join(dir, "probe-result"))
+				return len(probe) != 0
+			}, "isolated pane probe result")
+			if string(probe) != "no password input" {
+				t.Errorf("rejected password reached the fixture pane: outcome %q", probe)
+			}
+		})
+	})
 }
 
 func TestRootOwnedProcessRejectsOwnProcess(t *testing.T) {

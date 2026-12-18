@@ -160,8 +160,10 @@ func (a *app) task(w http.ResponseWriter, r *http.Request, slug string) {
 		writeError(w, http.StatusConflict, "Task exists in more than one folder")
 		return
 	}
-	t := matches[0]
+	a.renderTask(w, matches[0], view, bySlug)
+}
 
+func (a *app) renderTask(w http.ResponseWriter, t *Task, view string, bySlug map[string][]*Task) {
 	if view == "" {
 		view = "result"
 		if t.Result == "" {

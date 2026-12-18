@@ -82,6 +82,10 @@ func (p *prober) probeCollector(ctx context.Context, check checkDefinition) resu
 		return failure("Collector SSH server did not require public key authentication", nil, nil)
 	}
 	client := ssh.NewClient(transport, channels, requests)
+	return collectorSessionResult(ctx, client)
+}
+
+func collectorSessionResult(ctx context.Context, client *ssh.Client) result {
 	session, err := client.NewSession()
 	if err != nil {
 		return collectorSSHFailure(ctx, "Could not open collector SSH session", nil)

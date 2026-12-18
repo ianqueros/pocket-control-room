@@ -50,23 +50,25 @@ func TestPocketTaskImages(t *testing.T) {
 	}, "\n"), fixtureTime)
 	s := newTestServer(t, dir)
 
-	body := mustGet[detailJSON](t, s, "/api/tasks/pics").HTML
-	for _, want := range []string{
-		`<a href="/api/task-images/doing/images/chart.png" class="task-image"><img src="/api/task-images/doing/images/chart.png" alt="chart" loading="lazy"></a>`,
-		`<a href="/api/task-images/completed/old.png" class="task-image"><img src="/api/task-images/completed/old.png" alt="old"`,
-		`src="/api/task-images/doing/images/my%20chart.png"`,
-		`<a href="https://example.com/page"><img src="/api/task-images/doing/images/chart.png" alt="linked"`,
-		"escape", "text", "absolute", "data",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("rendered Markdown misses %q: %s", want, body)
+	t.Run("Markdown embeds only task images", func(t *testing.T) {
+		body := mustGet[detailJSON](t, s, "/api/tasks/pics").HTML
+		for _, want := range []string{
+			`<a href="/api/task-images/doing/images/chart.png" class="task-image"><img src="/api/task-images/doing/images/chart.png" alt="chart" loading="lazy"></a>`,
+			`<a href="/api/task-images/completed/old.png" class="task-image"><img src="/api/task-images/completed/old.png" alt="old"`,
+			`src="/api/task-images/doing/images/my%20chart.png"`,
+			`<a href="https://example.com/page"><img src="/api/task-images/doing/images/chart.png" alt="linked"`,
+			"escape", "text", "absolute", "data",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("rendered Markdown misses %q: %s", want, body)
+			}
 		}
-	}
-	for _, bad := range []string{"secret.png", "notes.txt", "/etc/x.png", "data:"} {
-		if strings.Contains(body, bad) {
-			t.Errorf("rendered Markdown contains %q: %s", bad, body)
+		for _, bad := range []string{"secret.png", "notes.txt", "/etc/x.png", "data:"} {
+			if strings.Contains(body, bad) {
+				t.Errorf("rendered Markdown contains %q: %s", bad, body)
+			}
 		}
-	}
+	})
 
 	for target, want := range map[string]struct{ contentType, body string }{
 		"/api/task-images/doing/images/chart.png":   {"image/png", string(pic)},
@@ -74,13 +76,15 @@ func TestPocketTaskImages(t *testing.T) {
 		"/api/task-images/doing/images/alias.png":   {"image/png", string(pic)},
 		"/api/task-images/doing/images/drawing.svg": {"image/svg+xml", svg},
 	} {
-		res := request(t, s, http.MethodGet, target, owner)
-		if res.status != http.StatusOK || res.header.Get("Content-Type") != want.contentType || res.body != want.body {
-			t.Errorf("GET %s: status %d, type %q, body %q", target, res.status, res.header.Get("Content-Type"), res.body)
-		}
-		if csp := res.header.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
-			t.Errorf("GET %s: Content-Security-Policy = %q", target, csp)
-		}
+		t.Run("serve "+target, func(t *testing.T) {
+			res := request(t, s, http.MethodGet, target, owner)
+			if res.status != http.StatusOK || res.header.Get("Content-Type") != want.contentType || res.body != want.body {
+				t.Errorf("GET %s: status %d, type %q, body %q", target, res.status, res.header.Get("Content-Type"), res.body)
+			}
+			if csp := res.header.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
+				t.Errorf("GET %s: Content-Security-Policy = %q", target, csp)
+			}
+		})
 	}
 
 	for _, target := range []string{
@@ -97,12 +101,16 @@ func TestPocketTaskImages(t *testing.T) {
 		"/api/task-images//etc/passwd.png",
 		"/api/task-images/",
 	} {
-		res := request(t, s, http.MethodGet, target, owner)
-		if res.status != http.StatusNotFound || strings.Contains(res.body, "PNG") {
-			t.Errorf("GET %s: status %d, body %q", target, res.status, res.body)
+		t.Run("reject "+target, func(t *testing.T) {
+			res := request(t, s, http.MethodGet, target, owner)
+			if res.status != http.StatusNotFound || strings.Contains(res.body, "PNG") {
+				t.Errorf("GET %s: status %d, body %q", target, res.status, res.body)
+			}
+		})
+	}
+	t.Run("only owner can read images", func(t *testing.T) {
+		if res := request(t, s, http.MethodGet, "/api/task-images/doing/images/chart.png"); res.status != http.StatusForbidden {
+			t.Errorf("GET image without owner: status %d", res.status)
 		}
-	}
-	if res := request(t, s, http.MethodGet, "/api/task-images/doing/images/chart.png"); res.status != http.StatusForbidden {
-		t.Errorf("GET image without owner: status %d", res.status)
-	}
+	})
 }

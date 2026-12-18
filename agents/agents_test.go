@@ -22,18 +22,70 @@ import (
 
 const testOwner = "owner@example.test"
 
-func TestAgentsHTTP(t *testing.T) {
+func TestSessionAppearingDuringResolution(t *testing.T) {
+	root := t.TempDir()
+	store, err := openHistory(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.root.Close() })
+
+	const pending = "11111111-1111-4111-8111-111111111111"
+	const actual = "22222222-2222-4222-8222-222222222222"
+	path := filepath.Join(root, "2026-01-01T00-00-00-123Z_"+pending+".jsonl")
+	real, err := filepath.EvalSymlinks(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected the session file to be absent: %v", err)
+	}
+	// Publish the real session after the first lookup but before the pending check.
+	writeFixture(t, path, sessionHeader(actual), 0o600)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	session, err := store.openSessionPath(path, real, err)
+	if err != nil || session.file == nil {
+		t.Fatalf("new session file not opened (pending ID %q): %v", session.pendingID, err)
+	}
+	history, err := store.load(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if history.id != actual {
+		t.Fatalf("expected the new file's header ID %q, got %q", actual, history.id)
+	}
+}
+
+const historySessionID = "11111111-1111-4111-8111-111111111111"
+
+type historyHTTPFixture struct {
+	dir, work, path, socket, pane string
+	client                       *http.Client
+	rpc                          herdrClient
+	command                      func(...string) []byte
+	stop                         func()
+	seq                          int
+}
+
+func newHistoryHTTPFixture(t *testing.T) *historyHTTPFixture {
+	t.Helper()
 	dir := shortTempDir(t)
 	sessions := filepath.Join(dir, ".omp", "agent", "sessions")
 	work := filepath.Join(sessions, "synthetic-workspace")
 	if err := os.MkdirAll(work, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	const id1 = "11111111-1111-4111-8111-111111111111"
-	const id2 = "22222222-2222-4222-8222-222222222222"
-	const id3 = "33333333-3333-4333-8333-333333333333"
-	path := filepath.Join(work, "2026-01-01T00-00-00_"+id1+".jsonl")
-	session := `{"type":"title","title":"private title metadata"}` + "\n" + sessionHeader(id1) + `
+	rpc, command, stop := namedHerdr(t, dir, "omp", "#!/bin/sh\nprintf '\\033]0;Fixture title\\007%s\\r\\n%s' 'synthetic terminal marker' '[sudo] password for fixture:'\nIFS= read -r unused\n")
+	socket := filepath.Join(dir, "pocket", "agents.sock")
+	client := startAgents(t, config{owner: testOwner, keyHash: testKeyHash(t), socket: socket, herdrSocket: rpc.path, sessions: sessions, uploads: filepath.Join(dir, "uploads")})
+	return &historyHTTPFixture{
+		dir: dir, work: work, path: filepath.Join(work, "2026-01-01T00-00-00_"+historySessionID+".jsonl"),
+		socket: socket, client: client, rpc: rpc, command: command, stop: stop,
+	}
+}
+
+func (f *historyHTTPFixture) startPane(t *testing.T) {
+	t.Helper()
+	session := `{"type":"title","title":"private title metadata"}` + "\n" + sessionHeader(historySessionID) + `
 {"type":"message","id":"one","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"question"},{"type":"image","data":"private image"}]}}
 {"type":"message","id":"two","parentId":"one","message":{"role":"assistant","content":[{"type":"thinking","thinking":"private thought"},{"type":"text","text":"First"},{"type":"toolCall","name":"private call"},{"type":"text","text":"answer"}]}}
 {"type":"custom_message","id":"custom","parentId":"two","content":"private custom"}
@@ -44,15 +96,7 @@ func TestAgentsHTTP(t *testing.T) {
 {"type":"custom","id":"marker","parentId":"four","message":{"content":"not a chat message"}}
 {"type":"title","title":"Does not move the leaf"}
 {"type":"message","id":"five","parentId":"sibling","message":{"role":"assistant","content":[{"type":"text","text":"Only after newline"}]}}`
-	writeFixture(t, path, session, 0o600)
-
-	rpc, command, stop := namedHerdr(t, dir, "omp", "#!/bin/sh\nprintf '\\033]0;Fixture title\\007%s\\r\\n%s' 'synthetic terminal marker' '[sudo] password for fixture:'\nIFS= read -r unused\n")
-	socket := filepath.Join(dir, "pocket", "agents.sock")
-	client := startAgents(t, config{owner: testOwner, keyHash: testKeyHash(t), socket: socket, herdrSocket: rpc.path, sessions: sessions, uploads: filepath.Join(dir, "uploads")})
-	get := func(path string) testResponse { return request(t, client, http.MethodGet, path, ownerHeaders()) }
-	if got := decode[agentList](t, get(agentsPath)); got.Agents == nil || len(got.Agents) != 0 {
-		t.Fatalf("empty herdr list: %+v", got)
-	}
+	writeFixture(t, f.path, session, 0o600)
 
 	var created struct {
 		Result struct {
@@ -62,146 +106,220 @@ func TestAgentsHTTP(t *testing.T) {
 			} `json:"root_pane"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(command("workspace", "create", "--cwd", work, "--label", "Fixture workspace"), &created); err != nil {
+	if err := json.Unmarshal(f.command("workspace", "create", "--cwd", f.work, "--label", "Fixture workspace"), &created); err != nil {
 		t.Fatal(err)
 	}
-	pane := created.Result.Pane.ID
-	if pane == "" {
+	f.pane = created.Result.Pane.ID
+	if f.pane == "" {
 		t.Fatal("herdr did not create a pane")
 	}
-	command("tab", "rename", created.Result.Pane.Tab, "Fixture tab")
-	command("pane", "rename", pane, "Fixture pane")
+	f.command("tab", "rename", created.Result.Pane.Tab, "Fixture tab")
+	f.command("pane", "rename", f.pane, "Fixture pane")
 	// The synthetic shell writes its prompt on startup. No input is sent to the pane.
 	await(t, func() bool {
-		tail, err := rpc.visibleTail(t.Context(), pane)
+		tail, err := f.rpc.visibleTail(t.Context(), f.pane)
 		return err == nil && strings.Contains(tail, "[sudo] password for fixture:")
 	}, "synthetic pane output")
 	await(t, func() bool {
-		s, err := rpc.snapshot(t.Context())
-		return err == nil && len(s.Agents) == 1 && s.Agents[0].PaneID == pane
+		s, err := f.rpc.snapshot(t.Context())
+		return err == nil && len(s.Agents) == 1 && s.Agents[0].PaneID == f.pane
 	}, "herdr to detect the synthetic omp process")
-	seq := 0
-	reportSession := func(path string) {
-		seq++
-		command("pane", "report-agent-session", "--source", "herdr:omp", "--agent", "omp", "--session-start-source", "resume", "--seq", strconv.Itoa(seq), "--agent-session-path", path, pane)
-		seq++
-		command("pane", "report-agent", "--source", "herdr:omp", "--agent", "omp", "--state", "blocked", "--seq", strconv.Itoa(seq), "--agent-session-path", path, pane)
-	}
-	reportSession(path)
+	f.reportSession(f.path)
+}
 
-	for _, endpoint := range []string{agentsPath, agentsPath + "/", "/"} {
-		res := get(endpoint)
-		got := decode[agentList](t, res)
-		if len(got.Agents) != 1 {
-			t.Fatalf("%s: want one agent, got %+v", endpoint, got)
-		}
-		a := got.Agents[0]
-		if a.PaneID != pane || a.Workspace != "Fixture workspace" || a.Tab != "Fixture tab" || a.Name != "Fixture pane" || a.Title != "Fixture title" || a.Status != "blocked" || a.CWD != work || a.SessionID != id1 || a.Preview != "Latest answer" || a.PasswordPrompt {
-			t.Errorf("%s: wrong agent: %+v", endpoint, a)
-		}
-		if bytes.Contains(res.body, []byte("synthetic terminal marker")) || bytes.Contains(res.body, []byte("password for fixture")) {
-			t.Error("agent listing leaked terminal output")
-		}
-	}
-	found := decode[struct {
-		Prompts []passwordPrompt `json:"prompts"`
-	}](t, get(agentsPath+"/password-prompts")).Prompts
-	if found == nil || len(found) != 0 {
-		t.Fatalf("agent output impersonating sudo qualified as a password prompt: %+v", found)
-	}
-	if mode := modeAt(t, filepath.Dir(socket)); mode.Perm() != 0o700 {
-		t.Fatalf("socket directory mode: %v", mode)
-	}
-	if mode := modeAt(t, socket); mode.Perm() != 0o600 || mode&os.ModeSocket == 0 {
-		t.Fatalf("socket mode: %v", mode)
-	}
+func (f *historyHTTPFixture) reportSession(path string) {
+	f.seq++
+	f.command("pane", "report-agent-session", "--source", "herdr:omp", "--agent", "omp", "--session-start-source", "resume", "--seq", strconv.Itoa(f.seq), "--agent-session-path", path, f.pane)
+	f.seq++
+	f.command("pane", "report-agent", "--source", "herdr:omp", "--agent", "omp", "--state", "blocked", "--seq", strconv.Itoa(f.seq), "--agent-session-path", path, f.pane)
+}
 
-	messages := agentsPath + "/" + pane + "/messages"
-	firstPage := decode[conversationPage](t, get(messages+"?limit=2"))
-	if firstPage.Workspace != "Fixture workspace" || firstPage.Name != "Fixture pane" || firstPage.Status != "blocked" {
-		t.Fatalf("wrong conversation labels or status: %+v", firstPage)
-	}
-	page := firstPage.messagePage
-	checkMessages(t, page, id1, "three", "three", "four")
-	if got, want := page.Messages[0], (message{ID: "three", Role: "user", Timestamp: "2026-01-01T00:00:03Z", Text: "follow-up /skill:fixture"}); got != want {
-		t.Errorf("skill prompt: got %+v, want %+v", got, want)
-	}
-	page = decode[messagePage](t, get("/"+pane+"/messages?before="+page.NextBefore))
-	checkMessages(t, page, id1, "", "one", "two")
-	want := []message{
-		{ID: "one", Role: "user", Timestamp: "2026-01-01T00:00:01Z", Text: "question"},
-		{ID: "two", Role: "assistant", Text: "First\nanswer"},
-	}
-	if !reflect.DeepEqual(page.Messages, want) {
-		t.Errorf("messages include incorrect text or roles: %+v", page.Messages)
-	}
-	for _, q := range []string{"?limit=0", "?limit=101", "?limit=2&limit=1", "?before=%XX", "?before=two&before=one", "?before=gone", "?before=sibling", "?before=marker"} {
-		if got := get(messages + q); got.status != http.StatusBadRequest {
-			t.Errorf("%s: want 400, got %d", q, got.status)
-		}
-	}
-	if got := get(agentsPath + "/w0:p0/messages"); got.status != http.StatusNotFound {
-		t.Errorf("unknown pane: want 404, got %d", got.status)
-	}
+func (f *historyHTTPFixture) get(t *testing.T, path string) testResponse {
+	t.Helper()
+	return request(t, f.client, http.MethodGet, path, ownerHeaders())
+}
 
-	appendFixture(t, path, "\n")
-	checkMessages(t, decode[messagePage](t, get(messages+"?limit=1")), id1, "five", "five")
-	checkMessages(t, decode[messagePage](t, get(messages+"?before=five&limit=2")), id1, "three", "three", "sibling")
-	checkMessages(t, decode[messagePage](t, get(messages)), id1, "", "one", "two", "three", "sibling", "five")
-	if got := get(messages + "?before=four"); got.status != http.StatusBadRequest {
-		t.Errorf("cursor from abandoned branch: want 400, got %d", got.status)
-	}
-	if got := decode[agentList](t, get(agentsPath)).Agents[0].Preview; got != "Only after newline" {
-		t.Errorf("preview after append: %q", got)
-	}
+func (f *historyHTTPFixture) messages(t *testing.T, query string) messagePage {
+	t.Helper()
+	return decode[messagePage](t, f.get(t, agentsPath+"/"+f.pane+"/messages"+query))
+}
 
-	// Same inode after truncation; a larger replacement must also reset the cache.
-	writeFixture(t, path, sessionHeader(id2)+textEntry("six", "After truncation"), 0o600)
-	checkMessages(t, decode[messagePage](t, get(messages)), id2, "", "six")
-	replacement := filepath.Join(work, "replacement")
-	writeFixture(t, replacement, sessionHeader(id3)+textEntry("seven", strings.Repeat("界", 200)), 0o600)
-	if err := os.Rename(replacement, path); err != nil {
-		t.Fatal(err)
+func (f *historyHTTPFixture) agent(t *testing.T, endpoint string) agent {
+	t.Helper()
+	got := decode[agentList](t, f.get(t, endpoint))
+	if len(got.Agents) != 1 {
+		t.Fatalf("%s: want one agent, got %+v", endpoint, got)
 	}
-	checkMessages(t, decode[messagePage](t, get(messages)), id3, "", "seven")
-	if got := decode[agentList](t, get(agentsPath)).Agents[0].Preview; got != strings.Repeat("界", 160)+"…" {
-		t.Errorf("preview after replacement: %q", got)
-	}
+	return got.Agents[0]
+}
 
-	outside := filepath.Join(dir, "outside.jsonl")
-	writeFixture(t, outside, sessionHeader("outside")+textEntry("outside", "Never return this"), 0o600)
-	alias := filepath.Join(work, "alias.jsonl")
-	if err := os.Symlink(path, alias); err != nil {
-		t.Fatal(err)
-	}
-	reportSession(alias)
-	checkMessages(t, decode[messagePage](t, get(messages)), id3, "", "seven")
-	if err := os.Remove(alias); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, alias); err != nil {
-		t.Fatal(err)
-	}
-	fifo := filepath.Join(work, "not-a-file.jsonl")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for _, unsafe := range []string{alias, outside, fifo} {
-		reportSession(unsafe)
-		if res := get(messages); res.status != http.StatusNotFound || bytes.Contains(res.body, []byte("Never return this")) {
-			t.Errorf("unsafe session %s: %d %s", filepath.Base(unsafe), res.status, res.body)
+func TestAgentsHTTP(t *testing.T) {
+	t.Run("empty list and private socket", func(t *testing.T) {
+		f := newHistoryHTTPFixture(t)
+		if got := decode[agentList](t, f.get(t, agentsPath)); got.Agents == nil || len(got.Agents) != 0 {
+			t.Errorf("empty herdr list: %+v", got)
 		}
-		if a := decode[agentList](t, get(agentsPath)).Agents[0]; a.SessionID != "" || a.Preview != "" {
-			t.Error("agent list leaked unconfined session information")
+		if mode := modeAt(t, filepath.Dir(f.socket)); mode.Perm() != 0o700 {
+			t.Errorf("socket directory mode: %v", mode)
 		}
-	}
+		if mode := modeAt(t, f.socket); mode.Perm() != 0o600 || mode&os.ModeSocket == 0 {
+			t.Errorf("socket mode: %v", mode)
+		}
+	})
 
-	stop()
-	for _, endpoint := range []string{agentsPath, messages} {
-		if got := get(endpoint); got.status != http.StatusServiceUnavailable {
-			t.Errorf("%s with herdr stopped: want 503, got %d", endpoint, got.status)
+	t.Run("labels and preview without terminal output", func(t *testing.T) {
+		f := newHistoryHTTPFixture(t)
+		f.startPane(t)
+		for _, endpoint := range []string{agentsPath, agentsPath + "/", "/"} {
+			res := f.get(t, endpoint)
+			got := decode[agentList](t, res)
+			if len(got.Agents) != 1 {
+				t.Errorf("%s: want one agent, got %+v", endpoint, got)
+				continue
+			}
+			a := got.Agents[0]
+			if a.PaneID != f.pane || a.Workspace != "Fixture workspace" || a.Tab != "Fixture tab" || a.Name != "Fixture pane" || a.Title != "Fixture title" || a.Status != "blocked" || a.CWD != f.work || a.SessionID != historySessionID || a.Preview != "Latest answer" || a.PasswordPrompt {
+				t.Errorf("%s: wrong agent: %+v", endpoint, a)
+			}
+			if bytes.Contains(res.body, []byte("synthetic terminal marker")) || bytes.Contains(res.body, []byte("password for fixture")) {
+				t.Error("agent listing leaked terminal output")
+			}
 		}
-	}
+		found := decode[struct {
+			Prompts []passwordPrompt `json:"prompts"`
+		}](t, f.get(t, agentsPath+"/password-prompts")).Prompts
+		if found == nil || len(found) != 0 {
+			t.Errorf("agent output impersonating sudo qualified as a password prompt: %+v", found)
+		}
+	})
+
+	t.Run("message pages and cursors", func(t *testing.T) {
+		f := newHistoryHTTPFixture(t)
+		f.startPane(t)
+		messages := agentsPath + "/" + f.pane + "/messages"
+		t.Run("history and conversation metadata", func(t *testing.T) {
+			firstPage := decode[conversationPage](t, f.get(t, messages+"?limit=2"))
+			if firstPage.Workspace != "Fixture workspace" || firstPage.Name != "Fixture pane" || firstPage.Status != "blocked" {
+				t.Errorf("wrong conversation labels or status: %+v", firstPage)
+			}
+			page := firstPage.messagePage
+			checkMessages(t, page, historySessionID, "three", "three", "four")
+			if got, want := page.Messages[0], (message{ID: "three", Role: "user", Timestamp: "2026-01-01T00:00:03Z", Text: "follow-up /skill:fixture"}); got != want {
+				t.Errorf("skill prompt: got %+v, want %+v", got, want)
+			}
+			escapedPane := strings.ReplaceAll(f.pane, ":", "%3A")
+			page = decode[messagePage](t, f.get(t, "/"+escapedPane+"/messages?before="+page.NextBefore))
+			checkMessages(t, page, historySessionID, "", "one", "two")
+			want := []message{
+				{ID: "one", Role: "user", Timestamp: "2026-01-01T00:00:01Z", Text: "question"},
+				{ID: "two", Role: "assistant", Text: "First\nanswer"},
+			}
+			if !reflect.DeepEqual(page.Messages, want) {
+				t.Errorf("messages include incorrect text or roles: %+v", page.Messages)
+			}
+		})
+		for _, q := range []string{"?limit=0", "?limit=101", "?limit=2&limit=1", "?before=%XX", "?before=two&before=one", "?before=gone", "?before=sibling", "?before=marker"} {
+			t.Run(q, func(t *testing.T) {
+				assertStatus(t, f.get(t, messages+q), http.StatusBadRequest)
+			})
+		}
+		t.Run("unknown pane", func(t *testing.T) {
+			assertStatus(t, f.get(t, agentsPath+"/w0:p0/messages"), http.StatusNotFound)
+		})
+	})
+
+	t.Run("finishing a partial line switches branches", func(t *testing.T) {
+		f := newHistoryHTTPFixture(t)
+		f.startPane(t)
+		checkMessages(t, f.messages(t, ""), historySessionID, "", "one", "two", "three", "four")
+		appendFixture(t, f.path, "\n")
+		checkMessages(t, f.messages(t, "?limit=1"), historySessionID, "five", "five")
+		checkMessages(t, f.messages(t, "?before=five&limit=2"), historySessionID, "three", "three", "sibling")
+		checkMessages(t, f.messages(t, ""), historySessionID, "", "one", "two", "three", "sibling", "five")
+		assertStatus(t, f.get(t, agentsPath+"/"+f.pane+"/messages?before=four"), http.StatusBadRequest)
+		if got := f.agent(t, agentsPath).Preview; got != "Only after newline" {
+			t.Errorf("preview after append: %q", got)
+		}
+	})
+
+	t.Run("truncation and replacement invalidate cached history", func(t *testing.T) {
+		f := newHistoryHTTPFixture(t)
+		f.startPane(t)
+		checkMessages(t, f.messages(t, ""), historySessionID, "", "one", "two", "three", "four")
+
+		const id2 = "22222222-2222-4222-8222-222222222222"
+		const id3 = "33333333-3333-4333-8333-333333333333"
+		// Same inode after truncation; a larger replacement must also reset the cache.
+		writeFixture(t, f.path, sessionHeader(id2)+textEntry("six", "After truncation"), 0o600)
+		t.Run("truncate", func(t *testing.T) {
+			checkMessages(t, f.messages(t, ""), id2, "", "six")
+		})
+		t.Run("replace", func(t *testing.T) {
+			replacement := filepath.Join(f.work, "replacement")
+			writeFixture(t, replacement, sessionHeader(id3)+textEntry("seven", strings.Repeat("界", 200)), 0o600)
+			if err := os.Rename(replacement, f.path); err != nil {
+				t.Fatal(err)
+			}
+			checkMessages(t, f.messages(t, ""), id3, "", "seven")
+			if got := f.agent(t, agentsPath).Preview; got != strings.Repeat("界", 160)+"…" {
+				t.Errorf("preview after replacement: %q", got)
+			}
+		})
+	})
+
+	t.Run("only regular files within the sessions root", func(t *testing.T) {
+		f := newHistoryHTTPFixture(t)
+		f.startPane(t)
+		outside := filepath.Join(f.dir, "outside.jsonl")
+		writeFixture(t, outside, sessionHeader("outside")+textEntry("outside", "Never return this"), 0o600)
+		alias := filepath.Join(f.work, "alias.jsonl")
+		t.Run("symlink within the root", func(t *testing.T) {
+			if err := os.Symlink(f.path, alias); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Remove(alias); err != nil {
+					t.Error(err)
+				}
+			})
+			f.reportSession(alias)
+			checkMessages(t, f.messages(t, ""), historySessionID, "", "one", "two", "three", "four")
+		})
+
+		fifo := filepath.Join(f.work, "not-a-file.jsonl")
+		for _, tc := range []struct {
+			path  string
+			setup func() error
+		}{
+			{alias, func() error { return os.Symlink(outside, alias) }},
+			{outside, nil},
+			{fifo, func() error { return syscall.Mkfifo(fifo, 0o600) }},
+		} {
+			t.Run(filepath.Base(tc.path), func(t *testing.T) {
+				if tc.setup != nil {
+					if err := tc.setup(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.reportSession(tc.path)
+				res := f.get(t, agentsPath+"/"+f.pane+"/messages")
+				if res.status != http.StatusNotFound || bytes.Contains(res.body, []byte("Never return this")) {
+					t.Errorf("unsafe session %s: %d %s", filepath.Base(tc.path), res.status, res.body)
+				}
+				if a := f.agent(t, agentsPath); a.SessionID != "" || a.Preview != "" {
+					t.Error("agent list leaked unconfined session information")
+				}
+			})
+		}
+	})
+
+	t.Run("herdr unavailable", func(t *testing.T) {
+		f := newHistoryHTTPFixture(t)
+		f.stop()
+		for _, endpoint := range []string{agentsPath, agentsPath + "/w0:p0/messages"} {
+			assertStatus(t, f.get(t, endpoint), http.StatusServiceUnavailable)
+		}
+	})
 }
 
 func TestRejectsProtocolMismatchBeforeListening(t *testing.T) {
@@ -241,7 +359,7 @@ func TestRejectsProtocolMismatchBeforeListening(t *testing.T) {
 
 func TestOwnerAndMethodsOverUnix(t *testing.T) {
 	// No upstream is needed: these requests must be rejected before touching herdr.
-	client := serveTestHandler(t, &app{owner: testOwner, keyHash: testKeyHash(t)})
+	client := serveTestHandler(t, (&app{owner: testOwner, keyHash: testKeyHash(t)}).handler())
 	for _, logins := range [][]string{nil, {"other@example.test"}, {testOwner, testOwner}, {testOwner + ", " + testOwner}} {
 		h := http.Header{"Tailscale-User-Login": logins}
 		for _, tc := range []struct{ method, path string }{
@@ -254,6 +372,17 @@ func TestOwnerAndMethodsOverUnix(t *testing.T) {
 				t.Errorf("%s %s with %v: want 403, got %d", tc.method, tc.path, logins, got.status)
 			}
 		}
+	}
+	for _, path := range []string{
+		"/unknown", "/api//agents", "/api/./agents", "/api/other/../agents", "/%2E/messages",
+		"/nested%2Fpane/prompt", "/api%2Fagents", "/api/agents/uploads/",
+	} {
+		t.Run(path, func(t *testing.T) {
+			res := request(t, client, http.MethodPost, path, ownerHeaders())
+			if res.status != http.StatusNotFound || string(res.body) != "{\"error\":\"Not Found\"}\n" || res.headers.Get("Location") != "" {
+				t.Fatalf("want JSON 404 without redirect, got %d %v %s", res.status, res.headers, res.body)
+			}
+		})
 	}
 	for _, tc := range []struct{ method, path, allow string }{
 		{http.MethodOptions, "*", http.MethodGet}, {http.MethodOptions, agentsPath, http.MethodGet},

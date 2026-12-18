@@ -48,6 +48,10 @@ func (lr *linkResolver) resolve(dest string) (string, bool) {
 		return "", false
 	}
 
+	return lr.resolveTaskLink(u)
+}
+
+func (lr *linkResolver) resolveTaskLink(u *url.URL) (string, bool) {
 	dir, file := path.Split(path.Join(lr.status, u.Path))
 	if !slices.Contains(statuses, strings.TrimSuffix(dir, "/")) {
 		return "", false

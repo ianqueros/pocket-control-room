@@ -110,10 +110,12 @@ func (s *Store) scanStatus(status string) ([]*Task, []Skipped, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	return s.scanEntries(status, entries)
+}
 
+func (s *Store) scanEntries(status string, entries []fs.DirEntry) ([]*Task, []Skipped, error) {
 	bySlug := map[string]*Task{}
 	var skipped []Skipped
-	var briefMod, resultMod = map[string]time.Time{}, map[string]time.Time{}
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".md") {
 			continue
@@ -141,20 +143,17 @@ func (s *Store) scanStatus(status string) ([]*Task, []Skipped, error) {
 		}
 		if isResult {
 			t.Result = e.Name()
-			resultMod[slug] = fi.ModTime()
+			t.Mod = fi.ModTime()
 		} else {
 			t.Brief = e.Name()
-			briefMod[slug] = fi.ModTime()
+			if t.Result == "" {
+				t.Mod = fi.ModTime()
+			}
 		}
 	}
 
 	tasks := make([]*Task, 0, len(bySlug))
-	for slug, t := range bySlug {
-		if t.Result != "" {
-			t.Mod = resultMod[slug]
-		} else {
-			t.Mod = briefMod[slug]
-		}
+	for _, t := range bySlug {
 		t.Title = s.title(t)
 		tasks = append(tasks, t)
 	}

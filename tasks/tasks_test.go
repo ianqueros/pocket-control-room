@@ -214,30 +214,38 @@ func TestPocketResultLifecycle(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "doing/older-result.md"), "# Older result\n", now.Add(-2*time.Hour))
 	s := newTestServer(t, dir)
 
-	list := mustGet[listJSON](t, s, "/api/tasks")
-	if len(list.Tasks) != 2 {
-		t.Fatalf("list before result: %+v", list)
-	}
-	wantTask(t, list.Tasks[0], "older", "doing", "Older task", "older.md", "older-result.md", now.Add(-2*time.Hour), false)
-	wantTask(t, list.Tasks[1], "alpha", "doing", "Alpha task", "alpha.md", "", now.Add(-3*time.Hour), false)
-	before := mustGet[detailJSON](t, s, "/api/tasks/alpha")
-	wantDetail(t, before, "brief", "tasks/doing/alpha.md", "Brief text.")
+	t.Run("brief is the default before a result", func(t *testing.T) {
+		list := mustGet[listJSON](t, s, "/api/tasks")
+		if len(list.Tasks) != 2 {
+			t.Fatalf("list before result: %+v", list)
+		}
+		wantTask(t, list.Tasks[0], "older", "doing", "Older task", "older.md", "older-result.md", now.Add(-2*time.Hour), false)
+		wantTask(t, list.Tasks[1], "alpha", "doing", "Alpha task", "alpha.md", "", now.Add(-3*time.Hour), false)
+		before := mustGet[detailJSON](t, s, "/api/tasks/alpha")
+		wantDetail(t, before, "brief", "tasks/doing/alpha.md", "Brief text.")
+	})
 
 	writeFile(t, filepath.Join(dir, "doing/alpha-result.md"), "# Alpha result\n\nDistinctive result text.\n", now)
-	list = mustGet[listJSON](t, s, "/api/tasks")
-	if len(list.Tasks) != 2 {
-		t.Fatalf("list after result: %+v", list)
-	}
-	wantTask(t, list.Tasks[0], "alpha", "doing", "Alpha task", "alpha.md", "alpha-result.md", now, false)
-	wantTask(t, list.Tasks[1], "older", "doing", "Older task", "older.md", "older-result.md", now.Add(-2*time.Hour), false)
-	for _, target := range []string{"/api/tasks/alpha", "/api/tasks/alpha?view=result"} {
-		detail := mustGet[detailJSON](t, s, target)
-		wantDetail(t, detail, "result", "tasks/doing/alpha-result.md", "Distinctive result text.")
-		wantTask(t, detail.Task, "alpha", "doing", "Alpha task", "alpha.md", "alpha-result.md", now, false)
-	}
-	brief := mustGet[detailJSON](t, s, "/api/tasks/alpha?view=brief")
-	wantDetail(t, brief, "brief", "tasks/doing/alpha.md", "Brief text.")
-	wantTask(t, brief.Task, "alpha", "doing", "Alpha task", "alpha.md", "alpha-result.md", now, false)
+	t.Run("result reorders the list", func(t *testing.T) {
+		list := mustGet[listJSON](t, s, "/api/tasks")
+		if len(list.Tasks) != 2 {
+			t.Fatalf("list after result: %+v", list)
+		}
+		wantTask(t, list.Tasks[0], "alpha", "doing", "Alpha task", "alpha.md", "alpha-result.md", now, false)
+		wantTask(t, list.Tasks[1], "older", "doing", "Older task", "older.md", "older-result.md", now.Add(-2*time.Hour), false)
+	})
+	t.Run("result is the default once written", func(t *testing.T) {
+		for _, target := range []string{"/api/tasks/alpha", "/api/tasks/alpha?view=result"} {
+			detail := mustGet[detailJSON](t, s, target)
+			wantDetail(t, detail, "result", "tasks/doing/alpha-result.md", "Distinctive result text.")
+			wantTask(t, detail.Task, "alpha", "doing", "Alpha task", "alpha.md", "alpha-result.md", now, false)
+		}
+	})
+	t.Run("brief is still available", func(t *testing.T) {
+		brief := mustGet[detailJSON](t, s, "/api/tasks/alpha?view=brief")
+		wantDetail(t, brief, "brief", "tasks/doing/alpha.md", "Brief text.")
+		wantTask(t, brief.Task, "alpha", "doing", "Alpha task", "alpha.md", "alpha-result.md", now, false)
+	})
 
 	if err := os.MkdirAll(filepath.Join(dir, "completed"), 0o755); err != nil {
 		t.Fatal(err)
@@ -247,14 +255,16 @@ func TestPocketResultLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	list = mustGet[listJSON](t, s, "/api/tasks")
-	if len(list.Tasks) != 2 {
-		t.Fatalf("list after move: %+v", list)
-	}
-	wantTask(t, list.Tasks[0], "alpha", "completed", "Alpha task", "alpha.md", "alpha-result.md", now, false)
-	detail := mustGet[detailJSON](t, s, "/api/tasks/alpha")
-	wantDetail(t, detail, "result", "tasks/completed/alpha-result.md", "Distinctive result text.")
-	wantTask(t, detail.Task, "alpha", "completed", "Alpha task", "alpha.md", "alpha-result.md", now, false)
+	t.Run("completed status follows the files", func(t *testing.T) {
+		list := mustGet[listJSON](t, s, "/api/tasks")
+		if len(list.Tasks) != 2 {
+			t.Fatalf("list after move: %+v", list)
+		}
+		wantTask(t, list.Tasks[0], "alpha", "completed", "Alpha task", "alpha.md", "alpha-result.md", now, false)
+		detail := mustGet[detailJSON](t, s, "/api/tasks/alpha")
+		wantDetail(t, detail, "result", "tasks/completed/alpha-result.md", "Distinctive result text.")
+		wantTask(t, detail.Task, "alpha", "completed", "Alpha task", "alpha.md", "alpha-result.md", now, false)
+	})
 }
 
 func TestPocketResultOnlyAndBriefOnly(t *testing.T) {

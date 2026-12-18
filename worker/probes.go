@@ -241,23 +241,30 @@ func (p *prober) probeHTTP(ctx context.Context, check checkDefinition) result {
 		return failure(fmt.Sprintf("Unexpected HTTP %d", resp.StatusCode), evidence, nil)
 	}
 	if check.ExpectedText != nil || check.ExpectedJSON != nil || check.ExpectedJSONArray {
-		if resp.StatusCode == http.StatusSwitchingProtocols {
-			return failure("HTTP upgrade did not return a response body", evidence, nil)
-		}
-		body, err := readBounded(resp.Body, maxBodyBytes)
-		if err != nil {
-			return failure("Could not read HTTP response", evidence, err)
-		}
-		if check.ExpectedText != nil && !bytes.Contains(body, []byte(*check.ExpectedText)) {
-			return failure("Expected text not found in HTTP response", evidence, nil)
-		}
-		if check.ExpectedJSON != nil || check.ExpectedJSONArray {
-			if err := matchJSON(body, check.ExpectedJSON, check.ExpectedJSONArray); err != nil {
-				return failure("Unexpected JSON response", evidence, err)
-			}
+		if summary, err := matchHTTPBody(resp, check); summary != "" {
+			return failure(summary, evidence, err)
 		}
 	}
 	return result{Status: "ok", Summary: fmt.Sprintf("HTTP %d", resp.StatusCode), Evidence: evidence}
+}
+
+func matchHTTPBody(resp *http.Response, check checkDefinition) (string, error) {
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return "HTTP upgrade did not return a response body", nil
+	}
+	body, err := readBounded(resp.Body, maxBodyBytes)
+	if err != nil {
+		return "Could not read HTTP response", err
+	}
+	if check.ExpectedText != nil && !bytes.Contains(body, []byte(*check.ExpectedText)) {
+		return "Expected text not found in HTTP response", nil
+	}
+	if check.ExpectedJSON != nil || check.ExpectedJSONArray {
+		if err := matchJSON(body, check.ExpectedJSON, check.ExpectedJSONArray); err != nil {
+			return "Unexpected JSON response", err
+		}
+	}
+	return "", nil
 }
 
 func decodeJSONDocument(body []byte) (any, error) {

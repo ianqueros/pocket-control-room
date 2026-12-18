@@ -25,7 +25,7 @@ func TestImageUploadsOverUnix(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.root.Close() })
-	client := serveTestHandler(t, &app{owner: testOwner, keyHash: testKeyHash(t), uploads: store})
+	client := serveTestHandler(t, (&app{owner: testOwner, keyHash: testKeyHash(t), uploads: store}).handler())
 	post := func(t *testing.T, types, intents []string, body io.Reader) testResponse {
 		t.Helper()
 		return requestBody(t, client, http.MethodPost, agentsPath+"/uploads", mutationHeaders(types, intents), body)
@@ -124,14 +124,16 @@ cat > "$HOME/pane-input"
 	}
 
 	client := startAgents(t, config{owner: testOwner, keyHash: testKeyHash(t), socket: filepath.Join(dir, "pocket", "agents.sock"), herdrSocket: herdr.path, sessions: sessions, uploads: uploads})
-	if _, err := os.Lstat(oldImage); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("startup expiry did not delete old upload: %v", err)
-	}
-	for _, path := range []string{unrelated, freshImage, outside} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("startup expiry removed %s: %v", filepath.Base(path), err)
+	t.Run("startup expiry only removes expired uploads", func(t *testing.T) {
+		if _, err := os.Lstat(oldImage); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("startup expiry did not delete old upload: %v", err)
 		}
-	}
+		for _, path := range []string{unrelated, freshImage, outside} {
+			if _, err := os.Stat(path); err != nil {
+				t.Errorf("startup expiry removed %s: %v", filepath.Base(path), err)
+			}
+		}
+	})
 
 	var created struct {
 		Result struct {
@@ -166,9 +168,15 @@ cat > "$HOME/pane-input"
 	}
 	reportSession("startup", stalePath)
 	msgPath := agentsPath + "/" + pane + "/messages"
-	if page := decode[messagePage](t, request(t, client, http.MethodGet, msgPath, ownerHeaders())); page.SessionID != stale {
-		t.Fatalf("fixture did not establish the initial session: %+v", page)
+	get := func(t *testing.T, path string) testResponse {
+		t.Helper()
+		return request(t, client, http.MethodGet, path, ownerHeaders())
 	}
+	t.Run("previous session is visible before switching", func(t *testing.T) {
+		if page := decode[messagePage](t, get(t, msgPath)); page.SessionID != stale {
+			t.Errorf("fixture did not establish the initial session: %+v", page)
+		}
+	})
 	reportSession("resume", currentPath)
 	reportStatus("blocked", currentPath)
 
@@ -198,8 +206,12 @@ cat > "$HOME/pane-input"
 			assertStatus(t, post(t, promptPath, mutationHeaders(tc.types, tc.intent), promptRequest{Text: "must not arrive", SessionID: current}), tc.status)
 		})
 	}
-	assertConflict(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "stale must not arrive", SessionID: stale}), "session_changed")
-	assertConflict(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "blocked must not arrive", SessionID: current}), "agent_blocked")
+	t.Run("stale session", func(t *testing.T) {
+		assertConflict(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "stale must not arrive", SessionID: stale}), "session_changed")
+	})
+	t.Run("blocked agent", func(t *testing.T) {
+		assertConflict(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "blocked must not arrive", SessionID: current}), "agent_blocked")
+	})
 	reportStatus("idle", currentPath)
 	for _, tc := range []struct {
 		name, text string
@@ -217,30 +229,38 @@ cat > "$HOME/pane-input"
 			assertStatus(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: tc.text, UploadIDs: tc.ids, SessionID: current}), tc.status)
 		})
 	}
-	assertStatus(t, post(t, agentsPath+"/w0:p0/prompt", goodPromptHeaders, promptRequest{Text: "must not arrive", SessionID: current}), 404)
+	t.Run("unknown pane", func(t *testing.T) {
+		assertStatus(t, post(t, agentsPath+"/w0:p0/prompt", goodPromptHeaders, promptRequest{Text: "must not arrive", SessionID: current}), 404)
+	})
 
 	const pending = "33333333-3333-7333-8333-333333333333"
 	const basename = "2026-01-01T00-00-00-123Z_" + pending + ".jsonl"
 	pendingPath := filepath.Join(sessions, basename)
 	reportSession("resume", pendingPath)
 	reportStatus("idle", pendingPath)
-	get := func(path string) testResponse { return request(t, client, http.MethodGet, path, ownerHeaders()) }
-	empty := decode[conversationPage](t, get(msgPath))
-	if empty.SessionID != pending || empty.Messages == nil || len(empty.Messages) != 0 || empty.NextBefore != "" || empty.Workspace != "Prompt fixture" || empty.Status != "idle" {
-		t.Fatalf("wrong pending session page: %+v", empty)
-	}
-	if a := decode[agentList](t, get(agentsPath)).Agents[0]; a.SessionID != pending || a.Preview != "" {
-		t.Fatalf("wrong pending session summary: %+v", a)
-	}
-	assertStatus(t, get(msgPath+"?before=not-a-message"), http.StatusBadRequest)
-	assertStatus(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "first prompt", SessionID: pending}), http.StatusNoContent)
+	var pendingInput string
+	t.Run("pending session can receive its first prompt", func(t *testing.T) {
+		empty := decode[conversationPage](t, get(t, msgPath))
+		if empty.SessionID != pending || empty.Messages == nil || len(empty.Messages) != 0 || empty.NextBefore != "" || empty.Workspace != "Prompt fixture" || empty.Status != "idle" {
+			t.Errorf("wrong pending session page: %+v", empty)
+		}
+		agents := decode[agentList](t, get(t, agentsPath)).Agents
+		if len(agents) != 1 || agents[0].SessionID != pending || agents[0].Preview != "" {
+			t.Errorf("wrong pending session summary: %+v", agents)
+		}
+		assertStatus(t, get(t, msgPath+"?before=not-a-message"), http.StatusBadRequest)
+		assertStatus(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "first prompt", SessionID: pending}), http.StatusNoContent)
+		pendingInput = "\x1b[200~first prompt\x1b[201~\r"
+	})
 
 	// The previously absent file appeared before prompt preflight. Its header wins.
 	writeFixture(t, pendingPath, sessionHeader(current), 0o600)
-	assertConflict(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "wrong header must not arrive", SessionID: pending}), "session_changed")
-	if page := decode[messagePage](t, get(msgPath)); page.SessionID != current {
-		t.Fatalf("basename overrode the new header: %+v", page)
-	}
+	t.Run("header supersedes pending session ID", func(t *testing.T) {
+		assertConflict(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "wrong header must not arrive", SessionID: pending}), "session_changed")
+		if page := decode[messagePage](t, get(t, msgPath)); page.SessionID != current {
+			t.Errorf("basename overrode the new header: %+v", page)
+		}
+	})
 	writeFixture(t, pendingPath, "", 0o600)
 
 	escapedParent := filepath.Join(sessions, "escaped")
@@ -268,32 +288,42 @@ cat > "$HOME/pane-input"
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reportSession("resume", tc.path)
-			assertStatus(t, get(msgPath), http.StatusNotFound)
+			assertStatus(t, get(t, msgPath), http.StatusNotFound)
 			assertConflict(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "unsafe path must not arrive", SessionID: pending}), "session_changed")
 		})
 	}
 	reportSession("resume", currentPath)
 	reportStatus("idle", currentPath)
 
-	png := readUploadID(t, requestBody(t, client, http.MethodPost, "/uploads", mutationHeaders([]string{"image/png"}, []string{"upload-image"}), strings.NewReader(pngFixture)))
-	jpeg := readUploadID(t, requestBody(t, client, http.MethodPost, agentsPath+"/uploads", mutationHeaders([]string{"image/jpeg"}, []string{"upload-image"}), strings.NewReader(jpegFixture)))
-	assertStatus(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "first line\r\nsecond line", UploadIDs: []string{png, jpeg}, SessionID: current}), http.StatusNoContent)
-	assertStatus(t, post(t, "/"+pane+"/prompt", goodPromptHeaders, promptRequest{UploadIDs: []string{jpeg}, SessionID: current}), http.StatusNoContent)
+	t.Run("only accepted prompts and uploads reach the pane", func(t *testing.T) {
+		png := readUploadID(t, requestBody(t, client, http.MethodPost, "/uploads", mutationHeaders([]string{"image/png"}, []string{"upload-image"}), strings.NewReader(pngFixture)))
+		jpeg := readUploadID(t, requestBody(t, client, http.MethodPost, agentsPath+"/uploads", mutationHeaders([]string{"image/jpeg"}, []string{"upload-image"}), strings.NewReader(jpegFixture)))
+		assertStatus(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "first line\r\nsecond line", UploadIDs: []string{png, jpeg}, SessionID: current}), http.StatusNoContent)
+		assertStatus(t, post(t, "/"+pane+"/prompt", goodPromptHeaders, promptRequest{UploadIDs: []string{jpeg}, SessionID: current}), http.StatusNoContent)
 
-	pngLine := "Attached image: " + filepath.Join(uploads, png+".png")
-	jpegLine := "Attached image: " + filepath.Join(uploads, jpeg+".jpg")
-	want := "\x1b[200~first prompt\x1b[201~\r" + "\x1b[200~first line\nsecond line\n" + pngLine + "\n" + jpegLine + "\x1b[201~\r" + "\x1b[200~" + jpegLine + "\x1b[201~\r"
+		pngLine := "Attached image: " + filepath.Join(uploads, png+".png")
+		jpegLine := "Attached image: " + filepath.Join(uploads, jpeg+".jpg")
+		want := pendingInput + "\x1b[200~first line\nsecond line\n" + pngLine + "\n" + jpegLine + "\x1b[201~\r" + "\x1b[200~" + jpegLine + "\x1b[201~\r"
+		checkPaneInput(t, dir, want)
+	})
+
+	t.Run("herdr unavailable", func(t *testing.T) {
+		stop()
+		assertStatus(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "herdr unavailable", SessionID: current}), http.StatusServiceUnavailable)
+	})
+}
+
+func checkPaneInput(t *testing.T, dir, want string) {
+	t.Helper()
 	var received []byte
+	path := filepath.Join(dir, "pane-input")
 	await(t, func() bool {
-		received, _ = os.ReadFile(filepath.Join(dir, "pane-input"))
+		received, _ = os.ReadFile(path)
 		return len(received) >= len(want)
-	}, "three complete prompts on the isolated PTY")
+	}, "complete prompts on the isolated PTY")
 	if string(received) != want {
 		t.Fatalf("pane input = %q, want exactly %q", received, want)
 	}
-
-	stop()
-	assertStatus(t, post(t, promptPath, goodPromptHeaders, promptRequest{Text: "herdr unavailable", SessionID: current}), http.StatusServiceUnavailable)
 }
 
 func mutationHeaders(types, intents []string) http.Header {
