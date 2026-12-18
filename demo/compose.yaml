@@ -40,9 +40,21 @@ services:
     volumes:
       - ./demo/seed.mjs:/seed.mjs:ro
     depends_on: [server, app]
-    networks: [probes, services]
+    networks: [probes, ingress]
 
-  # Stands in for Tailscale Serve: adds the owner identity header.
+  # Stands in for the pocket-agents host service with sample agents; reaches no real agent.
+  agents:
+    image: node:24-bookworm-slim
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: [node, /agents.mjs]
+    volumes:
+      - ./demo/agents.mjs:/agents.mjs:ro
+    networks: [ingress]
+
+  # Stands in for Tailscale Serve: adds the owner identity header and routes /api/agents.
   owner-proxy:
     image: node:24-bookworm-slim
     user: "10001:10001"
@@ -56,5 +68,5 @@ services:
       - ./demo/owner-proxy.mjs:/owner-proxy.mjs:ro
     ports:
       - "127.0.0.1:${POCKET_DEMO_PORT:-8080}:8080"
-    depends_on: [app]
-    networks: [services]
+    depends_on: [app, agents]
+    networks: [ingress]
