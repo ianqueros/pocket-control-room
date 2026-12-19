@@ -28,7 +28,7 @@ for ((i=0; i<100; i++)); do
   [[ -s $state/port ]] && break
   sleep .02
 done
-url=http://127.0.0.1:$(<"$state/port")
+printf 'https://127.0.0.1:%s\n' "$(<"$state/port")" > "$state/report-url"
 
 run_case() {
   local mode=$1 hook spool unit start output file check rc=0
@@ -55,8 +55,8 @@ run_case() {
     -p "RuntimeDirectory=$unit" -p RuntimeDirectoryMode=0700 \
     -p ProtectSystem=strict -p "ReadWritePaths=$spool" \
     -p "ExecStartPre=-$job start" -p "ExecStopPost=$hook" "${properties[@]}" \
-    --setenv="POCKET_REPORT_URL=$url" --setenv="POCKET_REPORT_TOKEN_FILE=$state/token" \
-    --setenv="POCKET_REPORT_SPOOL_DIR=$spool" --setenv=NO_PROXY=127.0.0.1 \
+    -p "BindReadOnlyPaths=$state/report-url:/etc/pocket/report-url" \
+    --setenv="POCKET_REPORT_TOKEN_FILE=$state/token" --setenv="POCKET_REPORT_SPOOL_DIR=$spool" \
     /bin/bash -ec '
       job=$1
       shift

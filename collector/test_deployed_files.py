@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import pwd
 import runpy
 import subprocess
 import sys
@@ -84,14 +85,24 @@ class DeployedFilesTest(unittest.TestCase):
                 later = job["file_metadata"](str(managed))
                 self.assertEqual(later["sha256"], hashlib.sha256(b"replacement inode").hexdigest())
 
-    def test_local_path_list_refuses_parent_traversal(self) -> None:
+    def test_local_path_list_resolves_only_the_configured_home(self) -> None:
         parse_paths = runpy.run_path(str(LOCAL_JOB))["parse_paths"]
+        account = pwd.getpwuid(os.getuid())
+        key = f"~{account.pw_name}/.config/example"
         self.assertEqual(
-            parse_paths("~owner/.config/example\n"),
-            {"~owner/.config/example": "/home/owner/.config/example"},
+            parse_paths(f"{key}\n", account.pw_name), {key: f"{account.pw_dir}/.config/example"}
         )
+        for invalid in (
+            "~another-user/.config/example",
+            f"~{account.pw_name}/.config/../../elsewhere",
+            f"{account.pw_dir}/.config/example",
+            "/etc//example",
+            "/etc/example\n/etc/example",
+        ):
+            with self.subTest(path=invalid), self.assertRaises(ValueError):
+                parse_paths(invalid, account.pw_name)
         with self.assertRaises(ValueError):
-            parse_paths("~owner/.config/../../elsewhere\n")
+            parse_paths(key)
 
 
 if __name__ == "__main__":

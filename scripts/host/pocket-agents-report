@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+
+host=${POCKET_AGENTS_REPORT_HOST:-}
+user=${POCKET_AGENTS_REPORT_USER:-}
+socket=${POCKET_AGENTS_REPORT_SOCKET:-}
+check=${POCKET_AGENTS_REPORT_CHECK_ID:-$host-pocket-agents}
+if [[ ! $host =~ ^[a-z0-9]+(-[a-z0-9]+)*$ || ! $check =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ||
+  ! $user =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*\$?$ || $user == root || $socket != /* ]] ||
+  ! uid=$(id -u -- "$user") || [[ $uid == 0 ]] || ! gid=$(id -g -- "$user"); then
+  printf 'Invalid Pocket Agents probe host, user, socket or check ID.\n' >&2
+  exit 2
+fi
+
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+started=$(stamp)
+code=$(setpriv --reuid "$uid" --regid "$gid" --init-groups --reset-env \
+  curl -q --silent --noproxy '*' --unix-socket "$socket" --connect-timeout 1 --max-time 3 \
+    --output /dev/null --write-out '%{http_code}' -- http://localhost/healthz) || code=000
+status=fail
+summary='Agents socket did not return the expected HTTP 403'
+if [[ $code == 403 ]]; then
+  status=ok
+  summary='Agents socket rejected an unauthenticated request'
+fi
+[[ $code =~ ^[0-9]{3}$ ]] || code=000
+printf -v evidence '{"http_status":"%s"}' "$code"
+exec /usr/local/bin/pocket-report --spool "$check" "$status" "$started" "$(stamp)" "$summary" "$evidence"

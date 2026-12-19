@@ -27,10 +27,10 @@ from tests.test_reports import report_tokens as report_tokens
 
 HOMELAB = "homelab-deployed-files"
 VPS = "vps-deployed-files"
-MAIN = "~owner/.config/example.conf"
+MAIN = "~local-user/.config/example.conf"
 SECOND = "/etc/example.conf"
 EXTRA = "/etc/deprecated.conf"
-SOURCE = "pocket:scripts/host/pocket-deployed-files"
+SOURCE = "example-config:hosts/example-host/etc/example.conf"
 
 
 @pytest.fixture

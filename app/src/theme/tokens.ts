@@ -19,7 +19,6 @@ export interface ThemeConfig {
   brand: { primary: string; secondary: string };
   status: Record<StatusToken, string>;
   schemes: Record<Scheme, Neutrals>;
-  iconTile: { dark: string; light: string };
   minContrast: number;
   radius: { sm: string; md: string; lg: string };
   font: { sans: string; mono: string };
@@ -151,8 +150,6 @@ export function themeCss(config: ThemeConfig) {
     pocketRadiusLg: config.radius.lg,
     pocketFontSans: config.font.sans,
     pocketFontMono: config.font.mono,
-    iconTileDark: config.iconTile.dark,
-    iconTileLight: config.iconTile.light,
   };
   return [
     `:root {\n  color-scheme: dark;\n${declarations(shared)}\n${declarations(palette(config, "dark"))}\n}`,

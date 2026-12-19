@@ -88,6 +88,15 @@ function SignIn({
   );
 }
 
+function OpenAuthenticatedPage() {
+  useEffect(() => window.location.reload(), []);
+  return (
+    <main className="page-width page-main">
+      <p role="status">Opening Pocket…</p>
+    </main>
+  );
+}
+
 export function AuthGate({
   children,
 }: {
@@ -165,6 +174,8 @@ export function AuthGate({
     );
   }
   if (!session.authenticated) return <SignIn zone={session.zone} onSignIn={setSession} />;
+  // Reload the public shell so authenticated pages get their configured image policy.
+  if (document.querySelector('meta[name="pocket-sign-in-shell"]')) return <OpenAuthenticatedPage />;
   if (location.pathname === "/" || location.pathname === "/sign-in") {
     const next = new URLSearchParams(location.search).get("next");
     if (next?.startsWith("/") && !next.startsWith("//") && !next.includes("\\")) {

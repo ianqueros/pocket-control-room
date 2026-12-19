@@ -2,7 +2,7 @@
 set +x
 set -euo pipefail
 umask 077
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
+cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
 if (( $# > 1 )) || [[ $# == 1 && $1 != test-alert ]]; then
   printf 'Usage: %s [test-alert]\n' "$0" >&2
@@ -34,12 +34,23 @@ if [[ -L "$config_dir" || ! -O "$config_dir" || $(stat -c %a -- "$config_dir") !
   exit 1
 fi
 
-require_secret_file() {
-  local path="$config_dir/$1"
+require_owner_file() {
+  local path="$1" label="$2"
   if [[ -L "$path" || ! -f "$path" || ! -O "$path" || $(stat -c %a -- "$path") != 600 ]]; then
-    printf 'Pocket requires an owner-only secret file (mode 0600): %s\n' "$path" >&2
+    printf 'Pocket requires an owner-only file (mode 0600) for %s.\n' "$label" >&2
     return 1
   fi
+}
+
+external_file() {
+  local path="$1" label="$2" resolved
+  require_owner_file "$path" "$label" || return
+  if [[ "$path" != /* ]] || ! resolved=$(realpath -e -- "$path") ||
+    [[ "$resolved" == "$PWD/"* ]]; then
+    printf '%s must be an absolute path outside the repository.\n' "$label" >&2
+    return 1
+  fi
+  printf '%s' "$resolved"
 }
 
 ensure_secret_file() {
@@ -51,51 +62,75 @@ ensure_secret_file() {
       openssl rand -hex 32 > "$tmp" && ln -T -- "$tmp" "$path"
     ) || return
   fi
-  require_secret_file "$name"
+  require_owner_file "$path" "$name"
 }
 
 read_secret() {
   local name="$1" path="$config_dir/$1" value
-  ensure_secret_file "$name" || return
+  require_owner_file "$path" "$name" || return
   value=$(<"$path")
   if [[ -z "$value" || "$value" == *$'\n'* ]]; then
-    printf 'Pocket requires a nonempty, single-line secret in %s\n' "$path" >&2
+    printf 'Pocket requires a nonempty, single-line secret for %s.\n' "$name" >&2
     return 1
   fi
   printf '%s' "$value"
 }
 
+: "${POCKET_OWNER_LOGIN:?set the expected Tailscale login}"
+: "${POCKET_PUBLIC_ORIGIN:?set the public HTTPS origin}"
+: "${POCKET_PRIVATE_ORIGIN:?set the private HTTPS origin}"
+if [[ "$POCKET_PUBLIC_ORIGIN" != https://* || "$POCKET_PRIVATE_ORIGIN" != https://* ]]; then
+  printf 'Pocket deployment origins must use HTTPS.\n' >&2
+  exit 1
+fi
+if ! login=$(tailscale status --json 2>/dev/null |
+  jq -er '.Self.UserID as $id | .User[($id | tostring)].LoginName | strings | select(length > 0)' 2>/dev/null) ||
+  [[ "$login" != "$POCKET_OWNER_LOGIN" ]]; then
+  printf 'The Tailscale login does not match POCKET_OWNER_LOGIN or is unavailable.\n' >&2
+  exit 1
+fi
+
 POCKET_DB_PASSWORD=$(read_secret db-password)
 POCKET_WORKER_TOKEN=$(read_secret worker-token)
+for name in telegram_bot_token telegram_chat_id resend_api_key report-token-hashes.json; do
+  require_owner_file "$config_dir/$name" "$name"
+done
+if ! jq -es 'length == 1 and (.[0] | type == "object" and length > 0)' \
+  "$config_dir/report-token-hashes.json" >/dev/null 2>&1; then
+  printf 'Pocket requires a nonempty report-token-hashes.json object.\n' >&2
+  exit 1
+fi
+
+POCKET_CHECKS_FILE=$(external_file "${POCKET_CHECKS_FILE:?set the checks JSON path}" POCKET_CHECKS_FILE)
+POCKET_ALERTS_SOURCE=$(external_file "${POCKET_ALERTS_SOURCE:?set the alerts JSON path}" POCKET_ALERTS_SOURCE)
+POCKET_COLLECTOR_KEY_FILE=$(external_file "${POCKET_COLLECTOR_KEY_FILE:?set the existing collector SSH key path}" POCKET_COLLECTOR_KEY_FILE)
+[[ -s "$POCKET_COLLECTOR_KEY_FILE" ]] || { printf 'The collector SSH key is empty.\n' >&2; exit 1; }
+
 ensure_secret_file gateway-proof
 gateway_hash=$(sha256sum < "$config_dir/gateway-proof")
-export POCKET_GATEWAY_PROOF_REVISION="${gateway_hash%% *}"
-for name in telegram_bot_token telegram_chat_id resend_api_key; do
-  require_secret_file "$name"
-done
-export POCKET_CONFIG_DIR="$config_dir" POCKET_CONFIG_UID="$(id -u)" POCKET_CONFIG_GID="$(id -g)"
-POCKET_OWNER_LOGIN=$(tailscale status --json | jq -er '.Self.UserID as $id | .User[($id | tostring)].LoginName | strings | select(length > 0)')
-export POCKET_DB_PASSWORD POCKET_OWNER_LOGIN POCKET_WORKER_TOKEN
+checks_hash=$(sha256sum < "$POCKET_CHECKS_FILE")
+alerts_hash=$(sha256sum < "$POCKET_ALERTS_SOURCE")
+reports_hash=$(sha256sum < "$config_dir/report-token-hashes.json")
+export POCKET_GATEWAY_PROOF_REVISION="${gateway_hash%% *}" POCKET_CHECKS_REVISION="${checks_hash%% *}"
+export POCKET_ALERTS_REVISION="${alerts_hash%% *}" POCKET_REPORT_HASHES_REVISION="${reports_hash%% *}"
+POCKET_CONFIG_UID=$(id -u)
+POCKET_CONFIG_GID=$(id -g)
+export POCKET_CONFIG_DIR="$config_dir" POCKET_CONFIG_UID POCKET_CONFIG_GID
+export POCKET_DB_PASSWORD POCKET_WORKER_TOKEN POCKET_OWNER_LOGIN POCKET_PUBLIC_ORIGIN POCKET_PRIVATE_ORIGIN
+export POCKET_CHECKS_FILE POCKET_ALERTS_SOURCE POCKET_COLLECTOR_KEY_FILE
 export POCKET_TASKS_DIR="${POCKET_TASKS_DIR:?set POCKET_TASKS_DIR to the task tree}"
 export POCKET_MANIFEST_DIR="${POCKET_MANIFEST_DIR:?set POCKET_MANIFEST_DIR to the deployed files manifest directory}"
-export POCKET_CHECKS_FILE="${POCKET_CHECKS_FILE:-$PWD/checks.json}"
-checks_hash=$(sha256sum < "$POCKET_CHECKS_FILE")
-export POCKET_CHECKS_REVISION="${checks_hash%% *}"
-[[ -f alerts.json ]] || { printf 'Copy alerts.example.json to alerts.json and edit it\n' >&2; exit 1; }
-alerts_hash=$(sha256sum < alerts.json)
-export POCKET_ALERTS_REVISION="${alerts_hash%% *}"
-hashes_file="$config_dir/report-token-hashes.json"
-if [[ ! -e "$hashes_file" && ! -L "$hashes_file" ]]; then
-  (set -o noclobber; printf '{}\n' > "$hashes_file")
-fi
-require_secret_file report-token-hashes.json
-reports_hash=$(sha256sum < "$hashes_file")
-export POCKET_REPORT_HASHES_REVISION="${reports_hash%% *}"
-if [[ ${1:-} == test-alert ]]; then
-  exec docker compose exec -T server pocket test-alert
-fi
-require_secret_file collector-key
+
 compose=(-f compose.yaml)
+assets="$config_dir/assets"
+if [[ -e "$assets" || -L "$assets" ]]; then
+  if [[ -L "$assets" || ! -d "$assets" || ! -O "$assets" || $(stat -c %a -- "$assets") != 700 ]]; then
+    printf 'Pocket requires an owner-only assets directory (mode 0700).\n' >&2
+    exit 1
+  fi
+  export POCKET_GROUP_ASSETS_DIR="$assets"
+  compose+=(-f compose.assets.yaml)
+fi
 socket="$HOME/.local/state/pocket-agents/agents.sock"
 if [[ -S "$socket" && ! -L "$socket" && -O "$socket" ]]; then
   # A restarted Agents service creates a new inode. Refresh the file bind on redeploy.
@@ -105,4 +140,9 @@ if [[ -S "$socket" && ! -L "$socket" && -O "$socket" ]]; then
 else
   printf 'No owner Agents socket. Public Agents access will be unavailable.\n' >&2
 fi
-exec docker compose "${compose[@]}" up -d --build
+if [[ ${1:-} == test-alert ]]; then
+  exec docker compose "${compose[@]}" exec -T server pocket test-alert
+fi
+docker compose "${compose[@]}" build
+docker compose "${compose[@]}" run --rm --no-deps -T server pocket validate-config
+exec docker compose "${compose[@]}" up -d --no-build

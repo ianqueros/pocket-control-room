@@ -74,7 +74,34 @@ make demo        # or: docker compose --env-file demo/demo.env up --build
 
 Open <http://localhost:8080>. The demo seeds a collector report, backup reports and a drift sample, probes `example.com` and a local target, and opens one incident on purpose after about a minute. Alerts go to a local stand-in, Telegram or email are outside its scope and have to be set up later. The Agents page talks to a stand-in with sample agents; any key unlocks it. Every credential under `demo/` is public and fake. `make demo-down` removes it.
 
-For a new deployment, copy `checks.example.json` to `checks.json`, then start from `alerts.example.json` and `scripts/host/deploy.sh`.
+### Configure a deployment
+
+Keep site configuration in `~/.config/pocket` (mode `0700`), outside this repo. Copy `checks.example.json` and `alerts.example.json` there as `checks.json` and `alerts.json` (mode `0600`). Edit the copies, then set:
+
+- `POCKET_CHECKS_FILE` and `POCKET_ALERTS_SOURCE` to their absolute paths.
+- `POCKET_COLLECTOR_KEY_FILE` to the absolute path of the existing collector SSH identity (mode `0600`). The worker still reads it from `/run/pocket-collector/key`.
+- `POCKET_OWNER_LOGIN` to the exact Tailscale owner login. Set `POCKET_PUBLIC_ORIGIN` and `POCKET_PRIVATE_ORIGIN` to distinct HTTPS origins on one hostname, without trailing slashes.
+- `POCKET_TASKS_DIR` and `POCKET_MANIFEST_DIR` to the task tree and the directory containing `manifest.json`. Both mounts are read-only.
+
+Before you run `scripts/host/deploy.sh`, supply `db-password`, `worker-token`, `telegram_bot_token`, `telegram_chat_id`, `resend_api_key`, and `report-token-hashes.json` in the configuration directory (mode `0600`). The report token policy maps host IDs to distinct SHA-256 hex digests. The deploy checks the external files before it starts services. It creates `gateway-proof` once and mounts it read-only.
+
+For optional group images, create `~/.config/pocket/assets` (mode `0700`) before deploy. Put the images and `groups.json` in that directory:
+
+```json
+{
+  "Example service": { "file": "example.svg" },
+  "Other service": { "url": "https://images.example.com/other.png" }
+}
+```
+
+Use exact group names and image basenames, with no subdirectories. See `demo/group-assets` for a working example. Once mounted, group images can change without a rebuild; reload the page after edits. Unavailable images use initials. The browser fetches HTTPS images directly without a referrer. Use only image hosts you trust.
+
+### Host inputs
+
+- All token reporters, including flush, read a single private HTTPS origin from `/etc/pocket/report-url`. Use a root-owned regular file, mode `0644`. Leave the host token separate in `/etc/pocket/report-token`.
+- Run `scripts/host/install-deployed-files.sh HOST USER PATH_LIST` as root on a host with reporting configured. Give it a reviewed file with one absolute path or `~USER/…` path per line. Use `-` for `USER` if all paths are absolute. The installer preserves the keys as written so they match `manifest.json`.
+- Install `pocket-agents-report` as `/usr/local/libexec/pocket/agents-report` and its service and timer as system units. Set `POCKET_AGENTS_REPORT_HOST`, `POCKET_AGENTS_REPORT_USER`, `POCKET_AGENTS_REPORT_SOCKET`, and `POCKET_AGENTS_REPORT_CHECK_ID` in root-owned `/etc/pocket/agents-report.env`. Use the socket owner's unprivileged user and an absolute socket path. The job expects the socket to return HTTP 403 without credentials.
+- For the optional collector jobs section, install root-owned `/etc/pocket/jobs.json` and `/etc/pocket/jobs.sql`, both mode `0600`. The settings object has `container`, `database`, `role`, and an optional `rollback_section` key. Use an existing read-only DB role. Adapt `collector/jobs.example.sql` to emit one JSON object with `scheduled_jobs`. To support rollback from the same sample, add the old jobs section as a sibling and set `rollback_section` to its exact key. Keep each list to 50 entries and error messages to 200 characters. The collector hashes both configured files for drift, but never includes their contents or SQL diagnostics.
 
 ## What it does
 

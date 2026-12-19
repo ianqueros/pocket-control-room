@@ -39,9 +39,6 @@ export const theme: ThemeConfig = {
       border: "#cdc6bf",
     },
   },
-  // Tiles behind app and company marks, the same in both schemes: dark for light marks,
-  // light for dark or thin marks.
-  iconTile: { dark: "#0b0908", light: "#f6f3ef" },
   // Brand and status colors are adjusted per scheme until text reaches this contrast ratio
   // against every surface. WCAG AA needs 4.5.
   minContrast: 4.6,

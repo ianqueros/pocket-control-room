@@ -1,7 +1,7 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Read-only host collector for Pocket.
 
-Installed on vps-1 as /usr/local/bin/pocket-collect (root:root 0755).
+Install as /usr/local/bin/pocket-collect (root:root 0755).
 The pocket-monitor user runs it through sudo from a forced SSH command.
 It prints one JSON object on stdout. It changes nothing and reads no .env file.
 """
@@ -20,9 +20,8 @@ import time
 from collections.abc import Callable, Iterable
 from typing import BinaryIO, TypedDict
 
-JOBS_DB_CONTAINER = "jobs-db"  # the job database container
-JOBS_DB_NAME = "jobs"
-JOBS_DB_ROLE = "pocket_monitor"
+JOBS_CONFIG = "/etc/pocket/jobs.json"
+JOBS_SQL = "/etc/pocket/jobs.sql"
 DISK_PATHS = ["/", "/var/lib/docker"]
 DEPLOYED_FILE_PATHS = (
     "/etc/docker/daemon.json",
@@ -36,7 +35,24 @@ DEPLOYED_FILE_PATHS = (
 )
 LOGIN_SHELLS_EXCLUDED = ("nologin", "false", "sync")
 MAX_ITEMS = 50
-ERROR_TEXT_LIMIT = 200
+JOB_CONNECTION_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+JOB_SECTION_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+HOST_SECTIONS = frozenset(
+    {
+        "host",
+        "collected_at",
+        "disk",
+        "memory",
+        "load",
+        "ssh",
+        "users",
+        "listening",
+        "firewall",
+        "deployed_files",
+        "duration_ms",
+        "scheduled_jobs",
+    }
+)
 
 
 class FileMetadata(TypedDict):
@@ -101,8 +117,12 @@ def file_metadata(path: str) -> FileMetadata | None:
 
 
 def deployed_files(
-    paths: Iterable[str] = DEPLOYED_FILE_PATHS,
+    paths: Iterable[str] | None = None,
 ) -> dict[str, dict[str, FileMetadata | None]]:
+    if paths is None:
+        paths = DEPLOYED_FILE_PATHS
+        if os.path.lexists(JOBS_CONFIG) or os.path.lexists(JOBS_SQL):
+            paths += (JOBS_CONFIG, JOBS_SQL)
     return {"files": {path: file_metadata(path) for path in paths}}
 
 
@@ -253,53 +273,94 @@ def firewall() -> dict[str, bool | int | str | None]:
     }
 
 
-JOBS_SQL = f"""
-SELECT jsonb_build_object(
-  'failed', COALESCE((SELECT jsonb_agg(f) FROM (
-      SELECT id, kind, schedule_id, source, requested_at, finished_at,
-             left(error_message, {ERROR_TEXT_LIMIT}) AS error_message
-      FROM job_runs
-      WHERE status = 'FAILED' AND requested_at > now() - interval '7 days'
-      ORDER BY requested_at DESC LIMIT {MAX_ITEMS}) f), '[]'::jsonb),
-  'schedules', COALESCE((SELECT jsonb_agg(s) FROM (
-      SELECT a.id, a.kind, a.name, a.recurrence, a.frequency, a.frequency_interval,
-             a.frequency_time, a.starts_at,
-             (SELECT max(e.requested_at) FROM job_runs e WHERE e.schedule_id = a.id) AS last_run_at,
-             (SELECT e.status FROM job_runs e WHERE e.schedule_id = a.id
-                ORDER BY e.requested_at DESC LIMIT 1) AS last_status
-      FROM job_schedules a
-      WHERE a.status = 'ACTIVE' AND a.deleted_at IS NULL
-      ORDER BY a.name LIMIT {MAX_ITEMS}) s), '[]'::jsonb),
-  'now', now())
-"""
+def read_private(path: str, limit: int) -> bytes:
+    file = open_regular(path)
+    if file is None:
+        raise ValueError("missing private jobs input")
+    with file:
+        info = os.fstat(file.fileno())
+        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("private jobs inputs must be owned by root with mode 0600")
+        data = file.read(limit + 1)
+        if not data.strip() or len(data) > limit:
+            raise ValueError("empty or oversized private jobs input")
+        return data
 
 
-def scheduled_jobs() -> object:
-    code, out, err = run(
-        [
-            "docker",
-            "exec",
-            JOBS_DB_CONTAINER,
-            "psql",
-            "-X",
-            "-q",
-            "-At",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-U",
-            JOBS_DB_ROLE,
-            "-d",
-            JOBS_DB_NAME,
-            "-c",
-            "SET default_transaction_read_only = on; SET statement_timeout = '10s';",
-            "-c",
-            JOBS_SQL,
-        ],
-        timeout=30,
-    )
-    if code != 0:
-        return {"error": err}
-    return json.loads(out)
+def connection_name(value: object) -> str:
+    if not isinstance(value, str) or not JOB_CONNECTION_NAME.fullmatch(value):
+        raise ValueError("invalid jobs connection name")
+    return value
+
+
+def scheduled_jobs() -> dict[str, object]:
+    keys = {"scheduled_jobs"}
+    try:
+        settings = json.loads(read_private(JOBS_CONFIG, 4096))
+        if not isinstance(settings, dict) or not settings.keys() <= {
+            "container",
+            "database",
+            "role",
+            "rollback_section",
+        }:
+            raise ValueError
+        rollback = settings.get("rollback_section")
+        if rollback is not None:
+            if (
+                not isinstance(rollback, str)
+                or not JOB_SECTION_NAME.fullmatch(rollback)
+                or rollback in HOST_SECTIONS
+            ):
+                raise ValueError
+            keys.add(rollback)
+        container = connection_name(settings.get("container"))
+        database = connection_name(settings.get("database"))
+        role = connection_name(settings.get("role"))
+        query = read_private(JOBS_SQL, 65536)
+    except (OSError, ValueError):
+        return dict.fromkeys(keys, {"error": "Missing or invalid private jobs configuration"})
+
+    try:
+        proc = subprocess.run(
+            [
+                "/usr/bin/docker",
+                "exec",
+                "-i",
+                container,
+                "psql",
+                "-X",
+                "-qAt",
+                "-v",
+                "ON_ERROR_STOP=1",
+                f"--username={role}",
+                f"--dbname={database}",
+                "-c",
+                "BEGIN READ ONLY; SET LOCAL statement_timeout = '10s';",
+                "-f",
+                "-",
+                "-c",
+                "ROLLBACK",
+            ],
+            input=query,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return dict.fromkeys(keys, {"error": "Could not query scheduled jobs"})
+
+    try:
+        jobs = json.loads(proc.stdout)
+        if (
+            isinstance(jobs, dict)
+            and jobs.keys() == keys
+            and all(isinstance(value, dict) for value in jobs.values())
+        ):
+            return jobs
+    except ValueError:
+        pass
+    return dict.fromkeys(keys, {"error": "Invalid scheduled jobs query output"})
 
 
 def main() -> None:
@@ -314,8 +375,8 @@ def main() -> None:
         "users": section(users),
         "listening": section(listening),
         "firewall": section(firewall),
-        "scheduled_jobs": section(scheduled_jobs),
         "deployed_files": section(deployed_files),
+        **scheduled_jobs(),
     }
     result["duration_ms"] = int((time.time() - started) * 1000)
     print(json.dumps(result, separators=(",", ":"), default=str))

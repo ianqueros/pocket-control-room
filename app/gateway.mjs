@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { groupImagesPath, readGroupImages, serveGroupImages } from "./gateway/group-images.mjs";
 import { error, methodNotAllowed, singleHeader } from "./gateway/http.mjs";
 import { proxyAgents, proxyImage, proxyJson, proxyReport } from "./gateway/proxy.mjs";
 import {
@@ -82,7 +83,18 @@ async function route(req, res, config, zone, ownerBytes) {
 
   const read = method === "GET" || method === "HEAD";
   const shell = read && shellFile(path, zone);
-  if (shell) return staticFile(req, res, config.dist, shell);
+  if (shell) {
+    if (shell !== "/index.html") return staticFile(req, res, config.dist, shell);
+    // The sign-in shell is public, but the configured image origins are not.
+    const authenticated =
+      owner ||
+      (req.headers.cookie && (await hasSession(req, res, config, zone).catch(() => false)));
+    if (authenticated) {
+      secureResponse(res, (await readGroupImages(config.groupAssets)).origins);
+      return staticFile(req, res, config.dist, shell);
+    }
+    return staticFile(req, res, config.dist, shell, true);
+  }
   const page = isPage(path);
 
   // Keep Serve owner authorization independent of FastAPI availability.
@@ -120,10 +132,15 @@ async function route(req, res, config, zone, ownerBytes) {
     return proxyJson(req, res, new URL(`.${path}${url.search}`, config.tasks), {
       headers: tasksHeaders(config, zone, "application/json"),
     });
+  if (inNamespace(path, rawPath, groupImagesPath)) {
+    if (path !== rawPath) return notFound();
+    return serveGroupImages(req, res, config.groupAssets, path);
+  }
   if (path.startsWith("/api/task-images/")) {
     if (!safeImagePath(rawPath)) return notFound();
     return proxyImage(req, res, url, config, zone);
   }
+  if (page) secureResponse(res, (await readGroupImages(config.groupAssets)).origins);
   return staticFile(req, res, config.dist, page ? "/index.html" : path);
 }
 
@@ -154,6 +171,7 @@ if (import.meta.main) {
     server: upstream("POCKET_SERVER_BASE_URL", "http://server:8080"),
     tasks: upstream("POCKET_TASKS_BASE_URL", "http://tasks:8080"),
     agentsSocket: "/run/pocket-agents/agents.sock",
+    groupAssets: "/run/pocket-group-assets",
     origins: {
       private: origin("POCKET_PRIVATE_ORIGIN", "https://pocket.example.com:8443"),
       public: origin("POCKET_PUBLIC_ORIGIN", "https://pocket.example.com"),

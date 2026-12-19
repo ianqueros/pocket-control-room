@@ -52,13 +52,13 @@ services:
       pocket.gateway-proof-sha256: ${POCKET_GATEWAY_PROOF_REVISION:-}
     volumes:
       - type: bind
-        source: ${POCKET_CHECKS_FILE:-./checks.json}
+        source: ${POCKET_CHECKS_FILE:?set POCKET_CHECKS_FILE}
         target: /app/checks.json
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${POCKET_ALERTS_SOURCE:-./alerts.json}
+        source: ${POCKET_ALERTS_SOURCE:?set POCKET_ALERTS_SOURCE}
         target: /app/alerts.json
         read_only: true
         bind:
@@ -110,7 +110,7 @@ services:
       POCKET_COLLECTOR_KEY_FILE: /run/pocket-collector/key
     volumes:
       - type: bind
-        source: ${POCKET_CONFIG_DIR:?use scripts/host/deploy.sh}/collector-key
+        source: ${POCKET_COLLECTOR_KEY_FILE:?set the host path to the collector key}
         target: /run/pocket-collector/key
         read_only: true
         bind:

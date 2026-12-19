@@ -19,7 +19,7 @@ import { AlertChannels } from "./modules/alerts/AlertChannels";
 import { AccessPage, AuthGate } from "./modules/auth/Access";
 import { getAlerts, type Alerts } from "./modules/alerts/api";
 import { agentsRoute, conversationRoute } from "./modules/agents/agents-routes";
-import { getChecks } from "./modules/checks/api";
+import { getChecks, getGroupImages } from "./modules/checks/api";
 import { CheckPage } from "./modules/checks/CheckPage";
 import { ChecksBoard } from "./modules/checks/ChecksBoard";
 import { OpenIncidents } from "./modules/checks/Incidents";
@@ -53,6 +53,7 @@ function Home() {
   const { health, tasks, alerts, onTestFinished, refreshKey } = useShell();
   const { search, hash } = useLocation();
   const checks = useRemote(getChecks, refreshKey);
+  const groupImages = useRemote(getGroupImages, refreshKey);
   const view = new URLSearchParams(search).get("view");
   if (view !== null) {
     const status = statusSchema.safeParse(view);
@@ -72,7 +73,7 @@ function Home() {
       </div>
       <StatusHero remote={checks} />
       <OpenIncidents remote={alerts} />
-      <ChecksBoard remote={checks} />
+      <ChecksBoard remote={checks} images={groupImages.snapshot?.value} />
       <SystemStatus health={health} tasks={tasks} />
       <AlertChannels remote={alerts} onTestFinished={onTestFinished} />
       <ReadyTasks remote={tasks} />

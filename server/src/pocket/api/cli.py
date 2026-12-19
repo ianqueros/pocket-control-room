@@ -5,23 +5,58 @@ import time
 import warnings
 from getpass import GetPassWarning, getpass
 from uuid import UUID
+from zoneinfo import ZoneInfoNotFoundError
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from pocket.api.auth import GATEWAY_PROOF_HEADER
+from pocket.api.auth import GATEWAY_PROOF_HEADER, load_report_token_hashes
 from pocket.config import Settings
-from pocket.domain.alerts import TestResult
+from pocket.domain.alerts import AlertSettings, TestResult
 from pocket.domain.auth import (
     MAX_PASSWORD_LENGTH,
     MIN_PASSWORD_LENGTH,
     password_bytes,
     password_hasher,
 )
-from pocket.domain.checks import now_utc
+from pocket.domain.checks import ReportCheckDefinition, load_definitions, now_utc
+from pocket.domain.delivery import read_secret
 from pocket.store.auth import AuthStore, auth_account
 from pocket.store.session import DATABASE_ERRORS, create_engine
+
+
+def validate_config() -> int:
+    try:
+        settings = Settings()
+        settings.read_gateway_proof()
+    except (OSError, ValueError):
+        print("Pocket settings or gateway proof are invalid.", file=sys.stderr)
+        return 1
+    try:
+        AlertSettings.load(settings.alerts_file)
+        for name in ("telegram_bot_token", "telegram_chat_id", "resend_api_key"):
+            read_secret(settings.alert_secrets_dir, name)
+    except (OSError, ValueError, ZoneInfoNotFoundError):
+        print("Pocket alert policy or delivery credentials are invalid.", file=sys.stderr)
+        return 1
+    try:
+        definitions = load_definitions(settings.checks_file)
+    except (OSError, ValueError):
+        print("Pocket check catalog is invalid.", file=sys.stderr)
+        return 1
+    try:
+        report_hosts = load_report_token_hashes(settings.report_token_hashes_file)
+        if not report_hosts or any(
+            check.report_host not in report_hosts
+            for check in definitions
+            if isinstance(check, ReportCheckDefinition)
+        ):
+            raise ValueError
+    except (OSError, ValueError):
+        print("Pocket report token policy is invalid or lacks a configured host.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def test_alert() -> int:
@@ -129,6 +164,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="pocket")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("test-alert")
+    commands.add_parser(
+        "validate-config", help="Check deployment files without opening the database"
+    )
     session = commands.add_parser("session").add_subparsers(dest="session_command", required=True)
     session.add_parser("list", help="List active sessions")
     revoke = session.add_parser("revoke", help="Revoke one active session or all active sessions")
@@ -142,6 +180,8 @@ def main() -> int:
         parser.error("unexpected arguments")
     if args.command == "test-alert":
         return test_alert()
+    if args.command == "validate-config":
+        return validate_config()
     if args.command == "password":
         new_password = read_password(args.stdin)
         if new_password is None:

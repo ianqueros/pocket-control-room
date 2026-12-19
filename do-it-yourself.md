@@ -33,7 +33,7 @@ Suggested stack, as used here: React and TypeScript for the PWA, a small Node ga
   - **Canary**: tests the probe network itself.
   - **Collector**: a read-only script on each server.
   - **Report**: pushed by hosts; see module 3.
-- Checks come from one config file in the repository. IDs are stable, so history survives edits. Use no credentials in targets.
+- Checks come from a private JSON file outside the repository. Set `POCKET_CHECKS_FILE` to its absolute path. Keep IDs stable so history survives edits. Use no credentials in targets.
 - A worker schedules the probes and posts results to the server over an authenticated internal API, with its own token. The browser can never reach that API.
 - **Retries within a run.** HTTP, TCP, TLS and canary probes retry a failed attempt up to twice, 15 seconds apart. The wait shrinks so a retry never overlaps the next scheduled run. A run fails only when all its attempts fail. Each result stores the attempt count and every error. Collector and report checks don't retry.
 - **Probe-network canary.** Make an HTTPS request by hostname to two independent, well-known endpoints. Either one answering means the network is up. When a target fails, the worker uses a recent canary verdict or runs the canary. If the network is down, the target shows "probe problem" and the failure does not count toward an incident. A successful target result always counts.
@@ -128,7 +128,7 @@ Unplugging the network during a backup still leads to a correct report once the 
 ### Requirements
 
 - Each host hashes its deployed configuration files (SHA-256, plus size, mode and owner) and reports them hourly. File contents never leave the host.
-- The configuration repository generates a manifest of the expected hashes for each host.
+- The configuration repository generates a manifest of the expected hashes for each host. Each source has a namespace and a canonical repository-relative path. Home paths keep their configured `~user/` key in both the manifest and reports.
 - Pocket compares the two and lists changed, missing and unlisted paths. Only the reader service mounts the manifest, read-only; the server fetches it over internal HTTP.
 - If the manifest is unavailable, say so and keep the previous comparison.
 

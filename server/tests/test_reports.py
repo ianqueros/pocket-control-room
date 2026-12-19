@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import socket
+import subprocess
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractAsyncContextManager, contextmanager
 from datetime import datetime, timedelta
@@ -43,7 +44,7 @@ REPORT_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "host" / "pock
 
 
 def running_report_gateway(
-    clock: ManualClock, delivered: list[datetime] | None = None
+    clock: ManualClock, tls: tuple[Path, Path], delivered: list[datetime] | None = None
 ) -> AbstractAsyncContextManager[httpx.AsyncClient]:
     app = create_app(clock=clock, poll_seconds=0.02)
     proof_header = b"x-pocket-gateway-proof"
@@ -62,7 +63,7 @@ def running_report_gateway(
         await app(scope, receive, send)
 
     if delivered is None:
-        return running_asgi(private_gateway)
+        return running_asgi(private_gateway, tls=tls)
 
     async def record_report(request: Request, call_next: RequestResponseEndpoint) -> Response:
         if request.method != "POST":
@@ -73,25 +74,31 @@ def running_report_gateway(
             delivered.append(datetime.fromisoformat(body["ended_at"]))
         return response
 
-    return running_asgi(BaseHTTPMiddleware(private_gateway, dispatch=record_report))
+    return running_asgi(BaseHTTPMiddleware(private_gateway, dispatch=record_report), tls=tls)
 
 
-async def run_spool_script(
-    url: str, token_file: Path, spool: Path, *args: str
+async def run_reporter(
+    url: str, token_file: Path, cert: Path, *args: str, spool: Path | None = None
 ) -> tuple[int, bytes]:
+    assert url.startswith("https://127.0.0.1:")
+    env = os.environ | {"CURL_CA_BUNDLE": str(cert), "POCKET_REPORT_TOKEN_FILE": str(token_file)}
+    if spool is not None:
+        env["POCKET_REPORT_SPOOL_DIR"] = str(spool)
+    # The installed command has no origin override. Replace only its file reader
+    # in this subprocess; the rest of the script uses real curl and TLS on loopback.
     process = await asyncio.create_subprocess_exec(
+        "/bin/bash",
+        "-c",
+        'source "$1"; fixture_url=${2%/}; shift 2; '
+        'report_origin() { printf "%s" "$fixture_url"; }; main "$@"',
+        "_",
         str(REPORT_SCRIPT),
+        url,
         *args,
-        env={
-            **os.environ,
-            "NO_PROXY": "127.0.0.1",
-            "POCKET_REPORT_URL": url,
-            "POCKET_REPORT_TOKEN_FILE": str(token_file),
-            "POCKET_REPORT_SPOOL_DIR": str(spool),
-        },
+        env=env,
         stderr=asyncio.subprocess.PIPE,
     )
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(15):
         _, stderr = await process.communicate()
     assert process.returncode is not None
     return process.returncode, stderr
@@ -117,12 +124,43 @@ def spool_body(ended: datetime) -> Evidence:
     return body
 
 
-async def ignore_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def stall_connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         await reader.read()
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+@pytest.fixture
+def report_tls(tmp_path: Path) -> tuple[Path, Path]:
+    cert, key = (tmp_path / name for name in ("report-cert.pem", "report-key.pem"))
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-out",
+            str(cert),
+            "-keyout",
+            str(key),
+        ],
+        check=True,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
+    return cert, key
 
 
 @pytest.fixture
@@ -145,20 +183,23 @@ def unreachable_url() -> Iterator[str]:
     with socket.socket() as listener:
         # Reserve a port without listening so no other service can answer the reporter.
         listener.bind(("127.0.0.1", 0))
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+        yield f"https://127.0.0.1:{listener.getsockname()[1]}"
 
 
-async def test_real_spool_queues_private_payload_and_preserves_job_exit_when_http_stalls(
+async def test_real_spool_queues_private_payload_and_preserves_job_exit_when_tls_stalls(
     report_token_file: Path,
+    report_tls: tuple[Path, Path],
     report_tokens: dict[str, str],
     spool: Path,
 ) -> None:
     body = spool_body(ManualClock("2026-01-02T13:00:00Z")())
-    stalled = await asyncio.start_server(ignore_http, "127.0.0.1", 0)
+    stalled = await asyncio.start_server(stall_connection, "127.0.0.1", 0)
     async with stalled:
-        url = f"http://127.0.0.1:{stalled.sockets[0].getsockname()[1]}"
+        url = f"https://127.0.0.1:{stalled.sockets[0].getsockname()[1]}"
         start = monotonic()
-        assert await run_spool_script(url, report_token_file, spool, *spool_args(body)) == (
+        assert await run_reporter(
+            url, report_token_file, report_tls[0], *spool_args(body), spool=spool
+        ) == (
             17,
             b"pocket-report: queued homelab-backup\n",
         )
@@ -177,6 +218,7 @@ async def test_real_spool_drops_expired_and_retries_rejected_reports_oldest_firs
     owner_login: str,
     report_tokens: dict[str, str],
     report_token_file: Path,
+    report_tls: tuple[Path, Path],
     spool: Path,
 ) -> None:
     clock = ManualClock("2026-01-02T13:00:00Z")
@@ -186,7 +228,9 @@ async def test_real_spool_drops_expired_and_retries_rejected_reports_oldest_firs
     )
     with unreachable_url() as url:
         for body in (newest, oldest, expired):
-            assert await run_spool_script(url, report_token_file, spool, *spool_args(body)) == (
+            assert await run_reporter(
+                url, report_token_file, report_tls[0], *spool_args(body), spool=spool
+            ) == (
                 17,
                 b"pocket-report: queued homelab-backup\n",
             )
@@ -196,10 +240,12 @@ async def test_real_spool_drops_expired_and_retries_rejected_reports_oldest_firs
     os.utime(oldest_file, (cutoff + 60, cutoff + 60))
 
     delivered: list[datetime] = []
-    async with running_report_gateway(clock, delivered) as client:
+    async with running_report_gateway(clock, report_tls, delivered) as client:
         url = str(client.base_url)
         report_token_file.write_text(report_tokens["workstation"] + "\n")
-        code, stderr = await run_spool_script(url, report_token_file, spool, "--flush")
+        code, stderr = await run_reporter(
+            url, report_token_file, report_tls[0], "--flush", spool=spool
+        )
         assert code != 0
         assert b"dropped expired report " in stderr
         assert b"flush deferred at homelab-backup" in stderr
@@ -207,7 +253,9 @@ async def test_real_spool_drops_expired_and_retries_rejected_reports_oldest_firs
         assert (await report_detail(client, owner_login))["history"] == []
 
         report_token_file.write_text(report_tokens["homelab"] + "\n")
-        assert await run_spool_script(url, report_token_file, spool, "--flush") == (0, b"")
+        assert await run_reporter(
+            url, report_token_file, report_tls[0], "--flush", spool=spool
+        ) == (0, b"")
         assert not list(spool.glob("*.json"))
         oldest_at = datetime.fromisoformat(str(oldest["ended_at"]))
         newest_at = datetime.fromisoformat(str(newest["ended_at"]))
@@ -837,10 +885,12 @@ async def test_first_report_is_due_at_the_next_local_slot_plus_grace(
 
 
 async def run_report_script(
-    url: str, token_file: Path, now: datetime, job_exit: int
+    url: str, token_file: Path, cert: Path, now: datetime, job_exit: int
 ) -> tuple[int, bytes]:
-    process = await asyncio.create_subprocess_exec(
-        str(REPORT_SCRIPT),
+    return await run_reporter(
+        url,
+        token_file,
+        cert,
         "homelab-backup",
         "fail",
         (now - timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -848,17 +898,7 @@ async def run_report_script(
         'Backup "failed"\nRetry next run',
         '{"items":{"db":false}}',
         str(job_exit),
-        env={
-            **os.environ,
-            "NO_PROXY": "127.0.0.1",
-            "POCKET_REPORT_URL": url,
-            "POCKET_REPORT_TOKEN_FILE": str(token_file),
-        },
-        stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await process.communicate()
-    assert process.returncode is not None
-    return process.returncode, stderr
 
 
 async def test_real_report_script_delivers_failure_evidence_and_preserves_job_exit(
@@ -867,12 +907,13 @@ async def test_real_report_script_delivers_failure_evidence_and_preserves_job_ex
     fake_providers: FakeProviders,
     owner_login: str,
     report_token_file: Path,
+    report_tls: tuple[Path, Path],
     report_clock: ManualClock,
 ) -> None:
     write_catalog(checks_file, report_definition())
-    async with running_report_gateway(report_clock) as client:
+    async with running_report_gateway(report_clock, report_tls) as client:
         code, stderr = await run_report_script(
-            str(client.base_url), report_token_file, report_clock(), 17
+            str(client.base_url), report_token_file, report_tls[0], report_clock(), 17
         )
         assert code == 17 and stderr == b""
         (run,) = (await report_detail(client, owner_login))["history"]
@@ -883,9 +924,11 @@ async def test_real_report_script_delivers_failure_evidence_and_preserves_job_ex
 
 
 async def test_real_report_script_preserves_job_exit_when_server_is_unreachable(
-    report_token_file: Path, report_clock: ManualClock
+    report_token_file: Path, report_tls: tuple[Path, Path], report_clock: ManualClock
 ) -> None:
     with unreachable_url() as url:
-        code, stderr = await run_report_script(url, report_token_file, report_clock(), 17)
+        code, stderr = await run_report_script(
+            url, report_token_file, report_tls[0], report_clock(), 17
+        )
     assert code == 17
     assert stderr == b"pocket-report: could not deliver homelab-backup\n"

@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 
 const privateURL = process.env.POCKET_E2E_PRIVATE_URL;
@@ -14,6 +15,13 @@ test("a privately enrolled passkey opens public Pocket, refreshes, and signs out
     // Deliberately spoof the Serve identity on the public listener too.
     extraHTTPHeaders: { "Tailscale-User-Login": process.env.POCKET_OWNER_LOGIN! },
   });
+  const remoteImage = "https://images.example.invalid/logo.svg";
+  await context.route(remoteImage, (route) =>
+    route.fulfill({
+      path: fileURLToPath(new URL("../../demo/group-assets/example.svg", import.meta.url)),
+      contentType: "image/svg+xml",
+    }),
+  );
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
   try {
@@ -50,6 +58,9 @@ test("a privately enrolled passkey opens public Pocket, refreshes, and signs out
 
     await privateOnlyRoutesAreHidden();
     expect((await context.request.get(`${publicURL}/api/tasks`)).status()).toBe(401);
+    for (const path of ["/api/group-images", "/api/group-images/example.svg"]) {
+      expect((await context.request.get(`${publicURL}${path}`)).status(), path).toBe(401);
+    }
     await page.goto(`${publicURL}/tasks`);
     await expect(page.getByRole("heading", { name: "Sign in to Pocket" })).toBeVisible();
     await expect(page.getByRole("navigation", { name: "Main" })).toHaveCount(0);
@@ -72,6 +83,13 @@ test("a privately enrolled passkey opens public Pocket, refreshes, and signs out
     await expect(page.getByRole("heading", { name: "Control room" })).toBeVisible();
     await expect(second.getByRole("heading", { name: "Control room" })).toBeVisible();
     expect(refreshRequests).toBe(1);
+    for (const tab of [page, second]) {
+      const image = tab.getByRole("region", { name: "Globex", exact: true }).locator("img");
+      await expect(image).toHaveAttribute("src", remoteImage);
+      await expect
+        .poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth))
+        .toBeGreaterThan(0);
+    }
     expect(
       await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length),
     ).toBe(0);

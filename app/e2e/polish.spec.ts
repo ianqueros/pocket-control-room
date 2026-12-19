@@ -60,34 +60,31 @@ for (const viewport of [
   });
 }
 
-test("check groups show their app icons and keep font icons for the others", async ({ page }) => {
+test("check groups show runtime images and fall back to initials", async ({ page }) => {
+  const remote = "https://images.example.invalid/logo.svg";
+  await page.route(remote, async (route) => {
+    expect((await route.request().allHeaders()).referer).toBeUndefined();
+    await route.fulfill({
+      path: fileURLToPath(new URL("../../demo/group-assets/example.svg", import.meta.url)),
+      contentType: "image/svg+xml",
+    });
+  });
   await page.goto("/");
   const board = page.getByRole("region", { name: "Checks", exact: true });
+  const icon = (name: string) => board.getByRole("region", { name }).getByTestId("group-icon");
   for (const [name, src] of [
-    ["Acme", "/brand/acme.svg"],
-    ["Globex", "/brand/globex.svg"],
-    ["Initech", "/brand/initech.svg"],
-    ["Pocket", "/icons/pocket.svg"],
+    ["Acme", "/api/group-images/example.svg"],
+    ["Globex", remote],
   ] as const) {
-    const icon = board.getByRole("region", { name }).getByTestId("group-icon").locator("img");
-    await expect(icon, name).toBeVisible();
-    await expect(icon, name).toHaveAttribute("src", src);
+    const image = icon(name).locator("img");
+    await expect(image).toHaveAttribute("src", src);
     await expect
-      .poll(() => icon.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth), {
-        message: name,
-      })
+      .poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth))
       .toBeGreaterThan(0);
-    // The whole mark stays inside its tile.
-    const tile = await box(icon.locator(".."));
-    const mark = await box(icon);
-    expect(mark.y, name).toBeGreaterThanOrEqual(tile.y - 0.5);
-    expect(mark.y + mark.height, name).toBeLessThanOrEqual(tile.y + tile.height + 0.5);
   }
-  for (const name of ["vps", "Backups"]) {
-    const icon = board.getByRole("region", { name }).getByTestId("group-icon");
-    await expect(icon.locator("img")).toHaveCount(0);
-    await expect(icon.locator(".material-icon")).toBeVisible();
-  }
+  await expect(icon("Initech")).toHaveText("I");
+  await expect(icon("Backups")).toHaveText("B");
+  await expect(icon("Test targets")).toHaveText("TT");
   // The hero keeps its accent gradients over the panel background.
   await expect(page.getByRole("region", { name: "Overall status" })).toHaveCSS(
     "background-image",

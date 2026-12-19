@@ -4,13 +4,16 @@
 import hashlib
 import json
 import os
+import pwd
+import re
 import stat
 import sys
 from datetime import datetime, timezone
 
 CONFIG = "/etc/pocket/deployed-files.paths"
 REPORT = "/usr/local/bin/pocket-report"
-HOSTS = ("homelab", "workstation")
+HOST = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+USER = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*\$?")
 
 
 def open_regular(path):
@@ -62,23 +65,46 @@ def read_text(path):
         return file.read().decode("utf-8")
 
 
-def parse_paths(text):
+def validate_host(host):
+    if len(host) > 128 or not HOST.fullmatch(host):
+        raise ValueError("Invalid deployed-files host")
+
+
+def owner_home(user):
+    if not USER.fullmatch(user):
+        raise ValueError("Invalid deployed-files user")
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        raise ValueError("Unknown deployed-files user") from None
+    if not home.startswith("/") or any(p in ("", ".", "..") for p in home[1:].split("/")):
+        raise ValueError("Expected a canonical home directory")
+    return home
+
+
+def parse_paths(text, user=None):
     paths = {}
+    home = owner_home(user) if user is not None else None
+    prefix = f"~{user}/"
     for key in text.removesuffix("\n").split("\n"):
-        if key.startswith("~owner/"):
-            path = "/home/" + key[1:]
-        elif key == "/home/owner" or key.startswith("/home/owner/"):
-            raise ValueError(f"Use ~owner/ for paths under the owner's home: {key!r}")
-        else:
+        if home is not None and key.startswith(prefix):
+            relative = key[len(prefix):]
+            path = f"{home}/{relative}"
+        elif key.startswith("/") and not (home and (key == home or key.startswith(f"{home}/"))):
+            relative = key[1:]
             path = key
+        else:
+            raise ValueError("Expected an absolute path or a path under the configured user")
         if (
-            not path.startswith("/")
-            or any(part in ("", ".", "..") for part in path[1:].split("/"))
+            len(key) > 512
+            or any(part in ("", ".", "..") for part in relative.split("/"))
             or any(ord(char) < 32 or ord(char) == 127 for char in key)
             or key in paths
         ):
-            raise ValueError(f"Invalid or duplicate managed path: {key!r}")
+            raise ValueError("Invalid or duplicate managed path")
         paths[key] = path
+    if len(paths) > 128:
+        raise ValueError("Too many managed paths")
     return paths
 
 
@@ -91,18 +117,22 @@ def timestamp():
 
 
 def main():
-    if len(sys.argv) == 4 and sys.argv[1] == "--prepare" and sys.argv[2] in HOSTS:
-        paths = parse_paths(read_text(os.path.abspath(sys.argv[3])))
-        print(sys.argv[2], *paths, sep="\n")
+    if len(sys.argv) == 5 and sys.argv[1] == "--prepare":
+        _, _, host, user, path_list = sys.argv
+        validate_host(host)
+        paths = parse_paths(read_text(os.path.abspath(path_list)), None if user == "-" else user)
+        print(host if user == "-" else f"{host} {user}", *paths, sep="\n")
         return
     if len(sys.argv) != 1:
-        raise ValueError("Usage: pocket-deployed-files [--prepare HOST PATH_LIST]")
+        raise ValueError("Usage: pocket-deployed-files [--prepare HOST USER PATH_LIST]")
 
     started = timestamp()
-    host, _, paths = read_text(CONFIG).partition("\n")
-    if host not in HOSTS:
-        raise ValueError("Invalid host in deployed-files.paths")
-    evidence = json.dumps(deployed_files(parse_paths(paths)), separators=(",", ":"))
+    header, _, paths = read_text(CONFIG).partition("\n")
+    host, separator, user = header.partition(" ")
+    validate_host(host)
+    evidence = json.dumps(
+        deployed_files(parse_paths(paths, user if separator else None)), separators=(",", ":")
+    )
     os.execv(REPORT, [
         REPORT, f"{host}-deployed-files", "ok", started, timestamp(),
         "Collected managed file hashes", evidence,

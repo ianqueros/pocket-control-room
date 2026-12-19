@@ -1,5 +1,6 @@
 import asyncio
 import socket
+import ssl
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -107,11 +108,21 @@ async def isolated_db(migrated_db: None) -> None:
 
 
 @asynccontextmanager
-async def running_asgi(app: ASGIApp) -> AsyncIterator[httpx.AsyncClient]:
+async def running_asgi(
+    app: ASGIApp, *, tls: tuple[Path, Path] | None = None
+) -> AsyncIterator[httpx.AsyncClient]:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, http="h11", lifespan="on", log_level="warning"))
+        config = uvicorn.Config(
+            app,
+            http="h11",
+            lifespan="on",
+            log_level="warning",
+            ssl_certfile=tls[0] if tls else None,
+            ssl_keyfile=tls[1] if tls else None,
+        )
+        server = uvicorn.Server(config)
         serving = asyncio.create_task(server.serve(sockets=[listener]))
         try:
             async with asyncio.timeout(5):
@@ -121,7 +132,10 @@ async def running_asgi(app: ASGIApp) -> AsyncIterator[httpx.AsyncClient]:
                         raise RuntimeError("Uvicorn stopped before listening")
                     await asyncio.sleep(0.01)
             async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False
+                base_url=f"{'https' if tls else 'http'}://127.0.0.1:{port}",
+                timeout=5,
+                trust_env=False,
+                verify=ssl.create_default_context(cafile=str(tls[0])) if tls else True,
             ) as client:
                 yield client
         finally:

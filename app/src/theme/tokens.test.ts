@@ -42,8 +42,6 @@ describe("theme CSS", () => {
       "pocket-radius-lg": theme.radius.lg,
       "pocket-font-sans": theme.font.sans,
       "pocket-font-mono": theme.font.mono,
-      "icon-tile-dark": theme.iconTile.dark,
-      "icon-tile-light": theme.iconTile.light,
     });
     expect(light.background).toBe(theme.schemes.light.background);
   });

@@ -31,11 +31,13 @@ const countLabels = {
 
 function Group({
   group,
+  image,
   at,
   open,
   onToggle,
 }: {
   group: CheckGroup;
+  image?: string;
   at: number;
   open: boolean;
   onToggle: () => void;
@@ -56,7 +58,7 @@ function Group({
             "min-h-12 w-full grid-cols-[auto_minmax(0,1fr)_auto_auto] rounded-md py-2.5 text-start hover:bg-muted",
           )}
         >
-          <GroupIcon name={group.name} />
+          <GroupIcon key={image} name={group.name} image={image} />
           <span className="min-w-0">
             <span id={headingId} className="block font-semibold wrap-anywhere">
               {group.name}
@@ -147,7 +149,13 @@ function Group({
   );
 }
 
-export function ChecksBoard({ remote }: { remote: Remote<ChecksSnapshot> }) {
+export function ChecksBoard({
+  remote,
+  images,
+}: {
+  remote: Remote<ChecksSnapshot>;
+  images?: ReadonlyMap<string, string>;
+}) {
   const { snapshot, phase } = remote;
   const groups = snapshot?.value.groups;
   const loading = phase === "checking" && snapshot === null;
@@ -199,6 +207,7 @@ export function ChecksBoard({ remote }: { remote: Remote<ChecksSnapshot> }) {
           <Group
             key={group.name}
             group={group}
+            image={images?.get(group.name)}
             at={snapshot.at}
             open={isGroupOpen(group, preferences)}
             onToggle={() =>

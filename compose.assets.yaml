@@ -1,0 +1,9 @@
+services:
+  app:
+    volumes:
+      - type: bind
+        source: ${POCKET_GROUP_ASSETS_DIR:?set the group assets directory}
+        target: /run/pocket-group-assets
+        read_only: true
+        bind:
+          create_host_path: false

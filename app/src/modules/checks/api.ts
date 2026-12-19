@@ -106,6 +106,10 @@ const checkDetailSchema = z.object({
 });
 
 const baselineAcceptanceSchema = z.object({ accepted: z.literal(true) });
+const groupImagesSchema = z.record(
+  z.string(),
+  z.union([z.string().startsWith("/api/group-images/"), z.url({ protocol: /^https$/ })]),
+);
 
 export type ChecksSnapshot = z.infer<typeof checksSchema>;
 export type CheckStatus = z.infer<typeof checkStatusSchema>;
@@ -120,6 +124,11 @@ export function checkPath(id: string) {
 
 export async function getChecks(signal: AbortSignal) {
   return checksSchema.parse(await (await getApi("/api/checks", signal)).json());
+}
+
+export async function getGroupImages(signal: AbortSignal) {
+  const response = await getApi("/api/group-images", signal);
+  return new Map(Object.entries(groupImagesSchema.parse(await response.json())));
 }
 
 export async function getCheck(id: string, signal: AbortSignal, before?: string) {

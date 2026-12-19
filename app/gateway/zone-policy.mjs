@@ -45,12 +45,13 @@ export function agentsHeaders(config) {
   return { [loginHeader]: config.owner, Accept: "application/json" };
 }
 
-/** @param {Reply} res */
-export function secureResponse(res) {
+/** @param {Reply} res @param {Iterable<string>} [imageOrigins] */
+export function secureResponse(res, imageOrigins) {
+  const imgSrc = imageOrigins ? ["'self'", "blob:", ...imageOrigins].join(" ") : "'self' blob:";
   res.setHeader("Cache-Control", "no-store");
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; frame-src 'self'; manifest-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+    `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src ${imgSrc}; frame-src 'self'; manifest-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
   );
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Content-Type-Options", "nosniff");

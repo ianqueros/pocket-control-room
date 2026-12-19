@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,9 +49,10 @@ async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), "pocket-gateway-"));
   const dist = pathToFileURL(`${dir}/`);
   const agentsSocket = join(dir, "agents.sock");
-  await mkdir(new URL("assets/", dist));
+  const groupAssets = join(dir, "group-assets");
+  await Promise.all([mkdir(new URL("assets/", dist)), mkdir(groupAssets)]);
   await Promise.all([
-    writeFile(new URL("index.html", dist), "<title>Pocket</title>"),
+    writeFile(new URL("index.html", dist), "<head><title>Pocket</title></head>"),
     writeFile(new URL("assets/shell.js", dist), "export {};"),
     writeFile(new URL("diagram.html", dist), "<title>Diagram</title>"),
     writeFile(new URL("manifest-public.webmanifest", dist), '{"short_name":"Pocket Public"}'),
@@ -111,12 +112,71 @@ async function fixture(t) {
     }),
     agentsSocket,
   );
-  const config = { owner, gatewayProof, origins, dist, server, tasks, agentsSocket };
+  const config = { owner, gatewayProof, origins, dist, server, tasks, agentsSocket, groupAssets };
   const privateBase = await listen(t, createGateway("private", config));
   const publicBase = await listen(t, createGateway("public", config));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  return { privateBase, publicBase, backend, taskCalls, agentCalls, state };
+  return { privateBase, publicBase, backend, taskCalls, agentCalls, state, groupAssets };
 }
+
+test("runtime group images stay private and cannot read unlisted or symlinked files", async (t) => {
+  const { groupAssets, publicBase, privateBase } = await fixture(t);
+  const mapPath = join(groupAssets, "groups.json");
+  const images = "/api/group-images";
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"/>';
+  await Promise.all([
+    writeFile(join(groupAssets, "example.svg"), svg),
+    writeFile(join(groupAssets, "unlisted.svg"), svg),
+    symlink(join(groupAssets, "example.svg"), join(groupAssets, "link.svg")),
+    writeFile(
+      mapPath,
+      JSON.stringify({
+        Local: { file: "example.svg" },
+        Remote: { url: "https://images.example.invalid/logo.png" },
+        Link: { file: "link.svg" },
+        Traversal: { file: "../index.html" },
+        Plaintext: { url: "http://images.example.invalid/plain.png" },
+        Credentials: { url: "https://user:password@other.example.invalid/logo.png" },
+      }),
+    ),
+  ]);
+  const get = (base, path, headers = {}) => fetch(new URL(path, base), { headers });
+  for (const path of [images, `${images}/example.svg`]) {
+    assert.equal((await get(publicBase, path)).status, 401);
+    assert.equal((await get(privateBase, path)).status, 403);
+  }
+  const shell = await get(publicBase, "/");
+  assert.match(await shell.text(), /pocket-sign-in-shell/);
+  assert.doesNotMatch(shell.headers.get("content-security-policy"), /images\.example/);
+  const page = await get(publicBase, "/", publicCookie);
+  assert.doesNotMatch(await page.text(), /pocket-sign-in-shell/);
+  assert.match(
+    page.headers.get("content-security-policy"),
+    /img-src 'self' blob: https:\/\/images\.example\.invalid;/,
+  );
+  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+  const mapping = await get(publicBase, images, publicCookie);
+  assert.equal(mapping.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await mapping.json(), {
+    Local: `${images}/example.svg`,
+    Remote: "https://images.example.invalid/logo.png",
+    Link: `${images}/link.svg`,
+  });
+  const file = await get(privateBase, `${images}/example.svg`, serveOwner);
+  assert.equal(await file.text(), svg);
+  assert.equal(file.headers.get("content-type"), "image/svg+xml");
+  assert.match(file.headers.get("content-security-policy"), /^sandbox;/);
+  for (const name of ["link.svg", "unlisted.svg", "%2Fexample.svg", "%65xample.svg"]) {
+    assert.equal((await get(publicBase, `${images}/${name}`, publicCookie)).status, 404, name);
+  }
+  const next = join(groupAssets, "groups.next");
+  await writeFile(next, '{"Local":{"url":"https://new.example.invalid/logo.png"}}');
+  await rename(next, mapPath);
+  assert.deepEqual(await (await get(privateBase, images, serveOwner)).json(), {
+    Local: "https://new.example.invalid/logo.png",
+  });
+  assert.equal((await get(privateBase, `${images}/example.svg`, serveOwner)).status, 404);
+});
 
 test("the public listener serves only the shell before authentication and fails closed on its session check", async (t) => {
   const { publicBase, backend, taskCalls, state } = await fixture(t);

@@ -11,6 +11,7 @@ from pydantic import (
     JsonValue,
     StringConstraints,
     TypeAdapter,
+    field_validator,
 )
 
 from pocket.domain.checks import CheckDefinition, Evidence, ReportCheckDefinition
@@ -18,14 +19,16 @@ from pocket.domain.report_schedule import parse_schedule
 
 
 def canonical_path(path: str) -> str:
-    if any(part in ("", ".", "..") for part in path.removeprefix("~owner")[1:].split("/")):
+    if any(part in ("", ".", "..") for part in path.partition("/")[2].split("/")):
         raise ValueError("expected a canonical deployed path")
     return path
 
 
 type ManagedPath = Annotated[
     str,
-    StringConstraints(max_length=512, pattern=r"^(~owner)?/[^\x00-\x1f\x7f]+$"),
+    StringConstraints(
+        max_length=512, pattern=r"^(~[A-Za-z_][A-Za-z0-9_.-]*\$?)?/[^\x00-\x1f\x7f]+$"
+    ),
     AfterValidator(canonical_path),
 ]
 type Host = Annotated[str, StringConstraints(max_length=128, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")]
@@ -38,7 +41,14 @@ class ManagedModel(BaseModel):
 
 class ExpectedFile(ManagedModel):
     sha256: Digest
-    source: str = Field(max_length=512, pattern=r"^(ops:hosts/|pocket:)[^\x00-\x1f\x7f]+$")
+    source: str = Field(max_length=512, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*:[^\x00-\x1f\x7f]+$")
+
+    @field_validator("source")
+    @classmethod
+    def canonical_source(cls, source: str) -> str:
+        if any(part in ("", ".", "..") for part in source.partition(":")[2].split("/")):
+            raise ValueError("expected a source namespace and a canonical repository path")
+        return source
 
 
 class ActualFile(ManagedModel):

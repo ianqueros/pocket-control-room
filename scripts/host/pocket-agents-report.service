@@ -1,0 +1,17 @@
+[Unit]
+Description=Report Pocket Agents socket health
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/pocket/agents-report.env
+ExecStart=/usr/local/libexec/pocket/agents-report
+TimeoutStartSec=20s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/pocket-report/spool
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
