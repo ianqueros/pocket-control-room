@@ -1,7 +1,13 @@
-import { type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, type MouseEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Lightbox, type LightboxImage } from "../components/Lightbox";
 import { splitMermaid } from "./markdown-blocks";
 import { MermaidDiagram } from "./MermaidDiagram";
+
+// React rewrites innerHTML for each new prop object, even when the HTML string hasn't changed.
+// Leave the DOM alone on unrelated renders so scrollable content keeps its position.
+const HtmlPart = memo(function HtmlPart({ html }: { html: string }) {
+  return <div className="contents" dangerouslySetInnerHTML={{ __html: html }} />;
+});
 
 /** Displays HTML from the Tasks API or renderMarkdownText. Never pass raw Markdown here. */
 export function Markdown({ html, task }: { html: string; task?: { hash: string; key: string } }) {
@@ -39,7 +45,7 @@ export function Markdown({ html, task }: { html: string; task?: { hash: string; 
       <div ref={container} className="markdown" onClick={task ? openTaskImage : undefined}>
         {parts.map((part, index) =>
           part.kind === "html" ? (
-            <div key={index} className="contents" dangerouslySetInnerHTML={{ __html: part.html }} />
+            <HtmlPart key={index} html={part.html} />
           ) : (
             <MermaidDiagram key={index} source={part.source} onOpen={setImage} />
           ),

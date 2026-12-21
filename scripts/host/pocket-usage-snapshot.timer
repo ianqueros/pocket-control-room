@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Pocket subscription usage every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

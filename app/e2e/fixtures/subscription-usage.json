@@ -1,0 +1,24 @@
+{
+  "reports": [
+    {
+      "provider": "anthropic",
+      "plan": "max",
+      "fetchedAt": 1800000000000,
+      "savedResets": 2,
+      "windows": [
+        { "id": "5h", "usedPercent": 42, "resetsAt": 1800000600000 },
+        { "id": "7d", "usedPercent": 70, "resetsAt": 1800180000000 }
+      ]
+    },
+    {
+      "provider": "openai-codex",
+      "plan": "pro",
+      "fetchedAt": 1799999880000,
+      "savedResets": 0,
+      "windows": [
+        { "id": "5h", "usedPercent": 90, "resetsAt": 1800008400000 },
+        { "id": "7d", "usedPercent": 89, "resetsAt": 1800406800000 }
+      ]
+    }
+  ]
+}

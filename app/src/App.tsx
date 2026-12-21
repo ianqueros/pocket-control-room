@@ -26,6 +26,7 @@ import { OpenIncidents } from "./modules/checks/Incidents";
 import { StatusHero } from "./modules/checks/StatusHero";
 import { getHealth, initialHealth, refreshHealth, type HealthState } from "./modules/status/health";
 import { SystemStatus } from "./modules/status/SystemStatus";
+import { SubscriptionUsage } from "./modules/subscriptions/SubscriptionUsage";
 import { getTasks, statusSchema, type TaskList } from "./modules/tasks/api";
 import { taskListPath } from "./modules/tasks/model";
 import { ReadyTasks, TasksPage } from "./modules/tasks/TaskLists";
@@ -74,6 +75,7 @@ function Home() {
       <StatusHero remote={checks} />
       <OpenIncidents remote={alerts} />
       <ChecksBoard remote={checks} images={groupImages.snapshot?.value} />
+      <SubscriptionUsage refreshKey={refreshKey} />
       <SystemStatus health={health} tasks={tasks} />
       <AlertChannels remote={alerts} onTestFinished={onTestFinished} />
       <ReadyTasks remote={tasks} />

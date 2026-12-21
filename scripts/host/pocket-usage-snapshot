@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+out="$HOME/.config/pocket/subscription-usage"
+mkdir -p -- "$out"
+if [[ -L "$out" || ! -O "$out" || $(stat -c %a -- "$out") != 700 ]]; then
+  printf 'Pocket requires an owner-only subscription usage directory (mode 0700).\n' >&2
+  exit 1
+fi
+tmp=$(mktemp -- "$out/.snapshot.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+
+# Raw provider responses (including stderr) must never be logged or written to disk.
+if ! timeout 30s omp usage --json --no-extensions 2>/dev/null | jq -ces '
+  def timestamp: numbers | select(. > 0 and . <= 8640000000000000 and floor == .);
+  def count: numbers | select(. >= 0 and . <= 9007199254740991 and floor == .);
+  def plan:
+    (strings | ascii_downcase) as $plan
+    | select(["free","go","plus","pro","max","max_5x","max_20x","team","business","enterprise","edu"] | index($plan))
+    | $plan;
+  def window($id):
+    first(.limits[]? | select(.window.id == $id and .scope.windowId == $id)
+      | (.amount.usedFraction | numbers) as $used
+      | {id: $id, usedPercent: ([($used * 10000 | round / 100), 0] | max | [., 100] | min),
+         resetsAt: ([.window.resetsAt | timestamp][0])});
+  select(length == 1)
+  | {reports: [.[0].reports[]?
+      | select(.provider == "anthropic" or .provider == "openai-codex")]
+      | sort_by(.provider, .metadata.credentialId)
+      | map((.fetchedAt | timestamp) as $fetched
+        | {provider, fetchedAt: $fetched,
+           plan: ([(if .provider == "anthropic" then .metadata.subscriptionPlan else .metadata.planType end) | plan][0]),
+           savedResets: ([.resetCredits.availableCount | count][0]),
+           windows: [window("5h"), window("7d")]}
+        | select(.windows | length > 0))}
+  | select(.reports | length > 0)
+' > "$tmp" 2>/dev/null; then
+  printf 'Subscription usage could not be refreshed; keeping the previous snapshot.\n' >&2
+  exit 1
+fi
+
+mv -fT -- "$tmp" "$out/snapshot.json"

@@ -322,6 +322,20 @@
     background: var(--muted);
   }
 
+  .usage-meter::-webkit-progress-bar {
+    background: var(--muted);
+  }
+
+  .usage-meter::-webkit-progress-value {
+    border-radius: inherit;
+    background: currentColor;
+  }
+
+  .usage-meter::-moz-progress-bar {
+    border-radius: inherit;
+    background: currentColor;
+  }
+
   .markdown pre {
     max-width: 100%;
     overflow-x: auto;

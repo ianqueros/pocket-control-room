@@ -96,6 +96,26 @@ For optional group images, create `~/.config/pocket/assets` (mode `0700`) before
 
 Use exact group names and image basenames, with no subdirectories. See `demo/group-assets` for a working example. Once mounted, group images can change without a rebuild; reload the page after edits. Unavailable images use initials. The browser fetches HTTPS images directly without a referrer. Use only image hosts you trust.
 
+### Optional subscription usage
+
+On the workstation that runs Pocket and is signed into omp, install the snapshot job as the
+same unprivileged user. It requires `omp` on the user service's `PATH` and `jq`. From this repo:
+
+```sh
+install -d -m 700 ~/.local/bin ~/.config/systemd/user
+install -m 755 scripts/host/pocket-usage-snapshot ~/.local/bin/pocket-usage-snapshot
+install -m 644 scripts/host/pocket-usage-snapshot.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now pocket-usage-snapshot.timer
+systemctl --user start pocket-usage-snapshot.service
+```
+
+At the next deploy, Pocket mounts only `~/.config/pocket/subscription-usage` read-only into
+the gateway. It never mounts omp credentials or publishes raw omp output. The job runs every
+five minutes; the board labels samples stale after 15 minutes and keeps the last snapshot
+if a fetch fails. To disable it, disable the timer, move the snapshot directory out of
+`~/.config/pocket`, and redeploy.
+
 ### Host inputs
 
 - All token reporters, including flush, read a single private HTTPS origin from `/etc/pocket/report-url`. Use a root-owned regular file, mode `0644`. Leave the host token separate in `/etc/pocket/report-token`.

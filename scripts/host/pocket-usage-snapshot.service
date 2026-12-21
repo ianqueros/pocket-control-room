@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect a private Pocket subscription usage snapshot
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/pocket-usage-snapshot
+TimeoutStartSec=40s
+UMask=0077
+NoNewPrivileges=yes
+LockPersonality=yes

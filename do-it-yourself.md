@@ -221,6 +221,19 @@ On cellular, with the VPN off: sign-in works, private routes return 404 even wit
 
 *Reference: `app/gateway.mjs`, `server/src/pocket/api/auth.py`.*
 
+## Module 8: subscription usage
+
+- The dashboard shows the owner each Claude and Codex plan's 5-hour and 7-day usage, reset
+  countdown, saved reset count where available, and the time the provider was last fetched.
+  Mark 70% as a warning and 90% as critical, with words as well as color.
+- Fetch on the workstation as the signed-in owner. Hand the gateway a read-only snapshot
+  containing only allowlisted plan and provider labels, usage numbers and times. Credentials,
+  account IDs, emails, and organization details do not leave the workstation's collector.
+- Retain the last report when collection fails. Mark reports older than 15 minutes stale,
+  and never imply that a past reset time means the quota has recovered.
+- Verify the dashboard at phone and desktop widths in light and dark. Exercise unavailable
+  data and confirm unauthenticated requests cannot read the snapshot.
+
 ## How to work on it
 
 - **One brief per change**, with sections Why, Change, Security, Tests, Limits and Done when. Split large changes into slices that are each reviewed before the next one starts.

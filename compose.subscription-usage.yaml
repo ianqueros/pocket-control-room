@@ -1,0 +1,11 @@
+services:
+  app:
+    environment:
+      POCKET_SUBSCRIPTION_USAGE_DIR: /run/pocket-subscription-usage
+    volumes:
+      - type: bind
+        source: ${POCKET_SUBSCRIPTION_USAGE_SOURCE:?set the subscription usage directory}
+        target: /run/pocket-subscription-usage
+        read_only: true
+        bind:
+          create_host_path: false

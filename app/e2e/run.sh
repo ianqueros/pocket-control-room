@@ -4,7 +4,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
 fixtures="$(mktemp -d)"
 export COMPOSE_PROJECT_NAME="pocket-e2e-$$"
-export COMPOSE_FILE="$PWD/compose.yaml:$PWD/compose.assets.yaml:$PWD/app/e2e/compose.yaml"
+export COMPOSE_FILE="$PWD/compose.yaml:$PWD/compose.assets.yaml:$PWD/compose.subscription-usage.yaml:$PWD/app/e2e/compose.yaml"
 export POCKET_TASKS_DIR="$fixtures/tasks"
 export POCKET_MANIFEST_DIR="$fixtures/manifest"
 export POCKET_HTTP_PORT=0
@@ -22,6 +22,7 @@ export POCKET_CONFIG_DIR="$fixtures/credentials" POCKET_CONFIG_UID="$(id -u)" PO
 # Required for base Compose interpolation; the e2e overlay removes this mount.
 export POCKET_COLLECTOR_KEY_FILE="$POCKET_CONFIG_DIR/unused-collector-key"
 export POCKET_GROUP_ASSETS_DIR="$fixtures/group-assets"
+export POCKET_SUBSCRIPTION_USAGE_SOURCE="$fixtures/subscription-usage"
 cleanup() {
   if [[ -n "${tls_pid:-}" ]]; then
     kill "$tls_pid" 2>/dev/null || true
@@ -34,6 +35,8 @@ trap cleanup EXIT
 mkdir -p -- "$POCKET_TASKS_DIR"/{doing,completed,backlog} "$POCKET_MANIFEST_DIR" "$POCKET_E2E_PROBE_STATE"
 mkdir -m 700 -- "$POCKET_CONFIG_DIR"
 mkdir -m 700 -- "$POCKET_GROUP_ASSETS_DIR"
+mkdir -m 700 -- "$POCKET_SUBSCRIPTION_USAGE_SOURCE"
+cp app/e2e/fixtures/subscription-usage.json "$POCKET_SUBSCRIPTION_USAGE_SOURCE/snapshot.json"
 cp demo/group-assets/example.svg "$POCKET_GROUP_ASSETS_DIR/"
 cat > "$POCKET_GROUP_ASSETS_DIR/groups.json" <<'EOF'
 {

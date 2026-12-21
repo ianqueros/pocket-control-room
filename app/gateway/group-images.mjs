@@ -1,8 +1,7 @@
-import { constants } from "node:fs";
-import { open } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { error } from "./http.mjs";
+import { openAsset } from "./runtime-files.mjs";
 
 /** @import { Incoming, Reply } from "./http.mjs" */
 
@@ -19,19 +18,6 @@ const mediaTypes = new Map([
   [".svg", "image/svg+xml"],
   [".webp", "image/webp"],
 ]);
-
-/** @param {string} path @param {number} maxSize */
-async function openAsset(path, maxSize) {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await file.stat();
-    if (stat.isFile() && stat.size > 0 && stat.size <= maxSize) return { file, size: stat.size };
-  } catch (err) {
-    await file.close();
-    throw err;
-  }
-  await file.close();
-}
 
 /** @param {string | undefined} directory */
 export async function readGroupImages(directory) {

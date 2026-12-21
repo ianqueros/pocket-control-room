@@ -17,6 +17,7 @@ import {
 } from "./gateway/routes.mjs";
 import { hasSession, proxyAuth } from "./gateway/sessions.mjs";
 import { staticFile } from "./gateway/static.mjs";
+import { serveSubscriptionUsage } from "./gateway/subscription-usage.mjs";
 import {
   backendHeaders,
   denySession,
@@ -123,6 +124,8 @@ async function route(req, res, config, zone, ownerBytes) {
       return error(res, 403, `Missing ${intent} intent`);
   }
   if (agent) return proxyAgents(req, res, config, url, agent.intent);
+  if (path === "/api/subscription-usage" && rawPath === path)
+    return serveSubscriptionUsage(req, res, config.subscriptionUsage);
   if (isHealthApi(path) || intent) {
     const headers = backendHeaders(req, config, zone, owner);
     if (intent) headers["x-pocket-intent"] = intent;
@@ -172,6 +175,7 @@ if (import.meta.main) {
     tasks: upstream("POCKET_TASKS_BASE_URL", "http://tasks:8080"),
     agentsSocket: "/run/pocket-agents/agents.sock",
     groupAssets: "/run/pocket-group-assets",
+    subscriptionUsage: process.env.POCKET_SUBSCRIPTION_USAGE_DIR,
     origins: {
       private: origin("POCKET_PRIVATE_ORIGIN", "https://pocket.example.com:8443"),
       public: origin("POCKET_PUBLIC_ORIGIN", "https://pocket.example.com"),

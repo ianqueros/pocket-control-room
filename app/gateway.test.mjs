@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { test } from "node:test";
 import { createGateway } from "./gateway.mjs";
 
@@ -50,6 +52,7 @@ async function fixture(t) {
   const dist = pathToFileURL(`${dir}/`);
   const agentsSocket = join(dir, "agents.sock");
   const groupAssets = join(dir, "group-assets");
+  const subscriptionUsage = join(dir, ".config/pocket/subscription-usage");
   await Promise.all([mkdir(new URL("assets/", dist)), mkdir(groupAssets)]);
   await Promise.all([
     writeFile(new URL("index.html", dist), "<head><title>Pocket</title></head>"),
@@ -112,12 +115,138 @@ async function fixture(t) {
     }),
     agentsSocket,
   );
-  const config = { owner, gatewayProof, origins, dist, server, tasks, agentsSocket, groupAssets };
+  const config = {
+    owner,
+    gatewayProof,
+    origins,
+    dist,
+    server,
+    tasks,
+    agentsSocket,
+    groupAssets,
+    subscriptionUsage,
+  };
   const privateBase = await listen(t, createGateway("private", config));
   const publicBase = await listen(t, createGateway("public", config));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  return { privateBase, publicBase, backend, taskCalls, agentCalls, state, groupAssets };
+  return {
+    privateBase,
+    publicBase,
+    backend,
+    taskCalls,
+    agentCalls,
+    state,
+    groupAssets,
+    subscriptionUsage,
+    dir,
+  };
 }
+
+test("the host snapshot exposes only quota data, retains it on failure, and requires Pocket access", async (t) => {
+  const { dir, subscriptionUsage, privateBase, publicBase } = await fixture(t);
+  const path = "/api/subscription-usage";
+  const get = (base, headers, method = "GET") => fetch(new URL(path, base), { headers, method });
+  assert.deepEqual(await (await get(privateBase, serveOwner)).json(), { reports: [] });
+  const source = join(dir, "fixture.json");
+  // Stand in for omp's remote provider responses; the real host script, file and gateway run.
+  await writeFile(join(dir, "omp"), '#!/bin/sh\ncat -- "$USAGE_FIXTURE"\n', { mode: 0o700 });
+  const collect = () =>
+    promisify(execFile)(
+      "bash",
+      [fileURLToPath(new URL("../scripts/host/pocket-usage-snapshot", import.meta.url))],
+      {
+        env: {
+          ...process.env,
+          HOME: dir,
+          PATH: `${dir}:${process.env.PATH}`,
+          USAGE_FIXTURE: source,
+        },
+      },
+    );
+  const secret = "fixture-private@example.invalid";
+  const fetchedAt = 1_800_000_000_000;
+  const limit = (id, usedFraction, resetsAt) => ({
+    scope: { windowId: id },
+    window: { id, resetsAt },
+    amount: { usedFraction },
+  });
+  const raw = {
+    reports: [
+      {
+        provider: "openai-codex",
+        fetchedAt,
+        metadata: { planType: "Plus", accountId: secret, orgName: secret, email: secret },
+        resetCredits: { availableCount: 2, credits: [{ id: secret }] },
+        limits: [
+          limit("5h", 0.58, fetchedAt + 60_000),
+          limit("7d", 1.07),
+          limit("7d-sonnet", 0.34),
+        ],
+      },
+      {
+        provider: "anthropic",
+        fetchedAt,
+        metadata: { subscriptionPlan: secret },
+        limits: [limit("5h", 0.69), limit("7d", 0.9)],
+      },
+      { provider: "other", fetchedAt, metadata: { email: secret }, limits: [limit("5h", 0.7)] },
+    ],
+  };
+  await writeFile(source, JSON.stringify(raw));
+  await collect();
+  const file = join(subscriptionUsage, "snapshot.json");
+  const snapshot = {
+    reports: [
+      {
+        provider: "anthropic",
+        fetchedAt,
+        plan: null,
+        savedResets: null,
+        windows: [
+          { id: "5h", usedPercent: 69, resetsAt: null },
+          { id: "7d", usedPercent: 90, resetsAt: null },
+        ],
+      },
+      {
+        provider: "openai-codex",
+        fetchedAt,
+        plan: "plus",
+        savedResets: 2,
+        windows: [
+          { id: "5h", usedPercent: 58, resetsAt: fetchedAt + 60_000 },
+          { id: "7d", usedPercent: 100, resetsAt: null },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), snapshot);
+  assert.equal((await get(privateBase, {})).status, 403);
+  assert.equal((await get(publicBase, serveOwner)).status, 401);
+  for (const [base, headers] of [
+    [privateBase, serveOwner],
+    [publicBase, publicCookie],
+  ]) {
+    const response = await get(base, headers);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await response.json(), snapshot);
+    const head = await get(base, headers, "HEAD");
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+    assert.equal((await get(base, headers, "POST")).status, 405);
+  }
+
+  await writeFile(source, JSON.stringify({ reports: [] }));
+  await assert.rejects(collect(), /keeping the previous snapshot/);
+  assert.deepEqual(await (await get(privateBase, serveOwner)).json(), snapshot);
+
+  await writeFile(file, JSON.stringify(raw));
+  const failed = await get(publicBase, publicCookie);
+  assert.equal(failed.status, 503);
+  assert.doesNotMatch(await failed.text(), /fixture-private/);
+  await rm(file);
+  await symlink(source, file);
+  assert.equal((await get(privateBase, serveOwner)).status, 503);
+});
 
 test("runtime group images stay private and cannot read unlisted or symlinked files", async (t) => {
   const { groupAssets, publicBase, privateBase } = await fixture(t);

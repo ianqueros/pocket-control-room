@@ -10,6 +10,7 @@
  * @property {URL} tasks
  * @property {string} agentsSocket
  * @property {string} [groupAssets]
+ * @property {string} [subscriptionUsage]
  * @property {Record<Zone, string>} origins
  */
 

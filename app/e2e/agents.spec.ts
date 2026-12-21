@@ -95,6 +95,64 @@ async function rejectInvalidKey(route: Route, expected = testKey) {
   return true;
 }
 
+// Stub only the workstation conversation, which requires a live omp pane outside Compose.
+test("wide agent tables keep their position across polling and new messages @webkit", async ({
+  page,
+  browserName,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seedKey(page);
+  const headings = Array.from({ length: 9 }, (_, index) => `Fixture_Column_${index + 1}`);
+  const markdown = [
+    `| ${headings.join(" | ")} |`,
+    `| ${headings.map(() => "---").join(" | ")} |`,
+    `| ${headings.map(() => "passed").join(" | ")} |`,
+  ].join("\n");
+  const messages: MessagesPage["messages"] = [
+    { id: "table", role: "assistant", timestamp: "", text: markdown },
+  ];
+  const thread: Omit<MessagesPage, "messages"> = {
+    ...primaryThread,
+    session_id: beforeSession,
+  };
+  await page.route(api, async (route) => {
+    if (await rejectInvalidKey(route)) return;
+    const path = decodeURIComponent(new URL(route.request().url()).pathname);
+    if (path === endpoint(primary)) return route.fulfill({ json: { ...thread, messages } });
+    return route.fulfill({ status: 404 });
+  });
+
+  await page.goto(panePath(primary));
+  const table = page.getByRole("table");
+  await expect(table.getByRole("columnheader", { name: "Fixture_Column_9" })).toBeAttached();
+  await expect(page.getByRole("status", { name: "Agent is working" })).toBeVisible();
+  const position = await table.evaluate((element) => {
+    element.scrollLeft = element.scrollWidth;
+    return element.scrollLeft;
+  });
+  expect(position).toBeGreaterThan(200);
+
+  const poll = page.waitForResponse(
+    (response) => decodeURIComponent(new URL(response.url()).pathname) === endpoint(primary),
+  );
+  // Make the poll visibly commit without changing the assistant's table.
+  thread.status = "idle";
+  await poll;
+  await expect(page.getByRole("status", { name: "Agent is working" })).toHaveCount(0);
+  expect(await table.evaluate((element) => element.scrollLeft)).toBe(position);
+
+  messages.push({ id: "next", role: "assistant", timestamp: "", text: "Another report arrived." });
+  await expect(page.getByText("Another report arrived.")).toBeVisible();
+  expect(await table.evaluate((element) => element.scrollLeft)).toBe(position);
+
+  // Playwright only supports wheel input on Chromium under mobile emulation.
+  if (browserName === "chromium") {
+    await table.hover();
+    await page.mouse.wheel(-position * 2, 0);
+    await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBe(0);
+  }
+});
+
 // Only the future Tailscale mount is stubbed. HTML and other APIs use the real test gateway.
 test("agent composer retains files and drafts across navigation and conflicts @webkit", async ({
   page,

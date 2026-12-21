@@ -131,6 +131,15 @@ if [[ -e "$assets" || -L "$assets" ]]; then
   export POCKET_GROUP_ASSETS_DIR="$assets"
   compose+=(-f compose.assets.yaml)
 fi
+usage="$config_dir/subscription-usage"
+if [[ -e "$usage" || -L "$usage" ]]; then
+  if [[ -L "$usage" || ! -d "$usage" || ! -O "$usage" || $(stat -c %a -- "$usage") != 700 ]]; then
+    printf 'Pocket requires an owner-only subscription usage directory (mode 0700).\n' >&2
+    exit 1
+  fi
+  export POCKET_SUBSCRIPTION_USAGE_SOURCE="$usage"
+  compose+=(-f compose.subscription-usage.yaml)
+fi
 socket="$HOME/.local/state/pocket-agents/agents.sock"
 if [[ -S "$socket" && ! -L "$socket" && -O "$socket" ]]; then
   # A restarted Agents service creates a new inode. Refresh the file bind on redeploy.
